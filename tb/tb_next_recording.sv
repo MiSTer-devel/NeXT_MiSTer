@@ -61,13 +61,63 @@ task abort_channel;
  end
 endtask
 integer i,n;
-bit abort_only;
+bit abort_only, mwf_test;
 initial begin
  abort_only=$test$plusargs("abortonly");
+ mwf_test=$test$plusargs("mwf");
  for(i=0;i<8192;i=i+1)ram[i]=32'h12345678;
  for(i=0;i<65536;i=i+1)dut.rom.mem[i]=16'h4e71;
  rp=0;longword(32'h04007ff0);longword(32'h01000100);
  rp=128;
+ if(mwf_test)begin
+  // Enable 68040 I+D caches with DTT0/DTT1 marking 0x0C..0x1F cache-inhibited,
+  // leaving 0x04..0x07 cacheable so RAM MWF writes exercise D-cache snooping.
+  word(16'h203c);longword(32'h0c03c040);word(16'h4e7b);word(16'h0006); // DTT0
+  word(16'h203c);longword(32'h100fc040);word(16'h4e7b);word(16'h0007); // DTT1
+  word(16'h203c);longword(32'h80008000);word(16'h4e7b);word(16'h0002); // CACR
+  // Prime RAM words and load them into the 68040 D-cache before MWF writes
+  store32(32'h04001000,32'h1b1b1b1b); // 00_01_10_11 in every byte
+  store32(32'h04001004,32'h1b1b1b1b);
+  store32(32'h04001008,32'h1b1b1b1b);
+  store32(32'h0400100c,32'h1b1b1b1b);
+  word(16'h2039);longword(32'h04001000); // move.l $04001000,d0 (fills D-cache line)
+  // RAM MWF0 (AB), MWF1 (ceil(A+B)), MWF2 ((1-A)B), MWF3 (A+B-AB)
+  store32(32'h10001000,32'h0055aaff); // new={0,1,2,3} across bytes
+  store32(32'h14001004,32'h0055aaff);
+  store32(32'h18001008,32'h0055aaff);
+  store32(32'h1c00100c,32'h0055aaff);
+  // Read back through cached 0x04001000..c into 0x04001100..c
+  word(16'h23f9);longword(32'h04001000);longword(32'h04001100);
+  word(16'h23f9);longword(32'h04001004);longword(32'h04001104);
+  word(16'h23f9);longword(32'h04001008);longword(32'h04001108);
+  word(16'h23f9);longword(32'h0400100c);longword(32'h0400110c);
+  // RAM MWF constant readbacks (MWF0=FFFFFFFF, MWF1..3=0)
+  word(16'h23f9);longword(32'h10001000);longword(32'h04001110);
+  word(16'h23f9);longword(32'h14001004);longword(32'h04001114);
+  word(16'h23f9);longword(32'h18001008);longword(32'h04001118);
+  word(16'h23f9);longword(32'h1c00100c);longword(32'h0400111c);
+  // VRAM MWF0..3 (0x0C..0x0F -> 0x0B)
+  store32(32'h0b000000,32'h1b1b1b1b);
+  store32(32'h0b000004,32'h1b1b1b1b);
+  store32(32'h0b000008,32'h1b1b1b1b);
+  store32(32'h0b00000c,32'h1b1b1b1b);
+  store32(32'h0c000000,32'h0055aaff);
+  store32(32'h0d000004,32'h0055aaff);
+  store32(32'h0e000008,32'h0055aaff);
+  store32(32'h0f00000c,32'h0055aaff);
+  word(16'h23f9);longword(32'h0b000000);longword(32'h04001120);
+  word(16'h23f9);longword(32'h0b000004);longword(32'h04001124);
+  word(16'h23f9);longword(32'h0b000008);longword(32'h04001128);
+  word(16'h23f9);longword(32'h0b00000c);longword(32'h0400112c);
+  // VRAM MWF constant readbacks + sub-word byte MWF1 write
+  word(16'h23f9);longword(32'h0c000000);longword(32'h04001130);
+  word(16'h23f9);longword(32'h0d000004);longword(32'h04001134);
+  store8(32'h0b000011,8'h1b);
+  store8(32'h0d000011,8'h55);
+  store8(32'h0b000010,8'h1b);
+  word(16'h23f9);longword(32'h0b000010);longword(32'h04001138);
+  store32(32'h04000104,32'h600df00d);word(16'h60fe);
+ end else begin
  store8(32'h0200e002,8'h02);store8(32'h0200e000,8'h08);
  arm(32'h04002000,32'h04002080);
  if(!abort_only)begin
@@ -82,16 +132,41 @@ initial begin
  arm(32'h04002100,32'h04002200);abort_channel;
  word(16'h46fc);word(16'h2000);
  store32(32'h04000104,32'h600df00d);word(16'h60fe);
+ end
  repeat(20)@(negedge clk);reset=0;
  n=0;
  while(ram[65]!=32'h600df00d && n<300000)begin @(negedge clk);n=n+1;end
  if(halted || ram[65]!=32'h600df00d)
-  $fatal(1,"recording abort did not return: PC=%08x marker=%08x",pc,ram[64]);
+ $fatal(1,"test did not return: PC=%08x marker=%08x",pc,ram[64]);
+ if(mwf_test)begin
+ // old=00_01_10_11 (0x1B) against new={0x00,0x55,0xAA,0xFF}:
+ // MWF0 (AB):      new=0->00, new=1->00_00_01_01=0x05, new=2->00_01_01_10=0x16, new=3->0x1B => 0x0005161B
+ // MWF1 (ceil):    new=0->0x1B, new=1->01_10_11_11=0x6F, new=2->10_11_11_11=0xBF, new=3->0xFF => 0x1B6FBFFF
+ // MWF2 ((1-A)B):  new=0->0x1B, new=1->00_01_01_10=0x16, new=2->00_00_01_01=0x05, new=3->0x00 => 0x1B160500
+ // MWF3 (A+B-AB):  new=0->0x1B, new=1->01_10_10_11=0x6B, new=2->10_10_11_11=0xAF, new=3->0xFF => 0x1B6BAFFF
+ if(ram[32'h1100>>2]!=32'h0005161b)$fatal(1,"RAM MWF0 got %08x",ram[32'h1100>>2]);
+ if(ram[32'h1104>>2]!=32'h1b6fbfff)$fatal(1,"RAM MWF1 got %08x",ram[32'h1104>>2]);
+ if(ram[32'h1108>>2]!=32'h1b160500)$fatal(1,"RAM MWF2 got %08x",ram[32'h1108>>2]);
+ if(ram[32'h110c>>2]!=32'h1b6bafff)$fatal(1,"RAM MWF3 got %08x",ram[32'h110c>>2]);
+ if(ram[32'h1110>>2]!=32'hffffffff || ram[32'h1114>>2]!=0 || ram[32'h1118>>2]!=0 || ram[32'h111c>>2]!=0)
+  $fatal(1,"RAM MWF constant readback mismatch");
+ if(ram[32'h1120>>2]!=32'h0005161b)$fatal(1,"VRAM MWF0 got %08x",ram[32'h1120>>2]);
+ if(ram[32'h1124>>2]!=32'h1b6fbfff)$fatal(1,"VRAM MWF1 got %08x",ram[32'h1124>>2]);
+ if(ram[32'h1128>>2]!=32'h1b160500)$fatal(1,"VRAM MWF2 got %08x",ram[32'h1128>>2]);
+ if(ram[32'h112c>>2]!=32'h1b6bafff)$fatal(1,"VRAM MWF3 got %08x",ram[32'h112c>>2]);
+ if(ram[32'h1130>>2]!=32'hffffffff || ram[32'h1134>>2]!=0)
+  $fatal(1,"VRAM MWF constant readback mismatch");
+ if((ram[32'h1138>>2] & 32'hffff0000)!=32'h1b6f0000)
+  $fatal(1,"VRAM byte MWF1 lane mask mismatch: %08x",ram[32'h1138>>2]);
+ $display("PASS: MWF0-3 Porter-Duff 2-bit raster ops + constant readbacks + D-cache snoop");
+ $display("ALL PASS");$finish;
+ end else begin
  if(!abort_only)begin
   for(i=2048;i<2080;i=i+1)if(ram[i]!=32'hffffffff)$fatal(1,"bad recorded sample at %0d",i);
   if(dut.intc.stat[22])$fatal(1,"sound-input interrupt not released after RESET");
  end
  $display("PASS: real CPU recording DMA and both abort paths return (abortonly=%0d)",abort_only);
  $display("ALL PASS");$finish;
+ end
 end
 endmodule
