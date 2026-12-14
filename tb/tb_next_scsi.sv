@@ -2571,7 +2571,21 @@ initial begin
 	`include "tb_next_scsi_dma_csr.svh"
 
 	//------------------------------------------------------------
-	// Shared floppy/SCSI DMA & 53C90 ESP protocol regressions
+	// Phase 1 regressions:
+	//  1. Shared floppy/SCSI DMA overrun (flp_active poison) + 0x45
+	//     DISABLE SELECTION/RESELECTION -> immediate WRITE(10)
+	//  2. FORMAT UNIT (0x04) FmtData=0, FmtData=1 empty & non-empty
+	//     defect lists, and invalid !FmtData && CmpLst
+	//  3. Disk MODE SELECT (6/10) (0x15/0x55) valid 512B vs invalid 1024B
+	//  4. MODE SENSE (10) (0x5A), page 0x08, READ DEFECT DATA (10) (0x37)
+	//  5. VERIFY (10) (0x2F BytChk=0/1 & OOR), WRITE AND VERIFY (0x2E),
+	//     REZERO (0x01), SEEK (10) (0x2B), SEND DIAGNOSTIC (0x1D),
+	//     RESERVE/RELEASE (0x16/0x17), SYNCHRONIZE CACHE (0x35)
+	//  6. Multi-sector TRANSFER PAD (0x98) with ESPCTRL_MODE_DMA=0
+	//     and single-byte non-DMA TRANSFER PAD (0x18)
+	//  7. SELECT WITH ATN + DMA (0xC2), immediate MESSAGE REJECT on
+	//     extended SDTR before ti_out_last, SET ATN (0x1A) + MSG_ABORT
+	//     (0x06), and DISCONNECT (0x27)
 	//------------------------------------------------------------
 	esp_wr8(6'h20, 8'h30);
 
@@ -2601,7 +2615,152 @@ initial begin
 	for (i = 0; i < 512; i = i + 1) if (disk[2*512 + i] !== (8'hC3 ^ i[7:0])) ok = 0;
 	check(ok, "WRITE(10) immediately after floppy overrun completes cleanly without timeout");
 
-	// 2. Multi-sector TRANSFER PAD (0x98) with ESPCTRL_MODE_DMA=0 & single-byte 0x18
+	// 2. FORMAT UNIT (0x04)
+	select_atn6(8'h04, 8'h00, 0, 0, 0, 0);
+	wait_irq; read_intr(intr);
+	finish_command(sts);
+	check(sts == 8'h00, "FORMAT UNIT (FmtData=0): GOOD status");
+
+	select_atn6(8'h04, 8'h08, 0, 0, 0, 0);   // FmtData=0, CmpLst=1 -> illegal
+	wait_irq; read_intr(intr);
+	finish_command(sts);
+	check(sts == 8'h02, "FORMAT UNIT (!FmtData && CmpLst): CHECK CONDITION");
+
+	select_atn6(8'h04, 8'h10, 0, 0, 0, 0);   // FmtData=1, 4-byte header (len=0)
+	wait_irq; read_intr(intr);
+	ram_put(BUF+0, 0); ram_put(BUF+1, 0); ram_put(BUF+2, 0); ram_put(BUF+3, 0);
+	ini_wr32(BUF); ptr_wr32(6'h14, BUF + 32'd16); csr_cmd(8'h11);
+	esp_wr8(6'h00, 4); esp_wr8(6'h01, 0); esp_wr8(6'h03, 8'h90);
+	wait_irq; read_intr(intr);
+	finish_command(sts);
+	check(sts == 8'h00, "FORMAT UNIT (FmtData=1, empty defect list): GOOD status");
+
+	select_atn6(8'h04, 8'h18, 0, 0, 0, 0);   // FmtData=1, CmpLst=1, 4+8 bytes
+	wait_irq; read_intr(intr);
+	ram_put(BUF+0, 0); ram_put(BUF+1, 0); ram_put(BUF+2, 0); ram_put(BUF+3, 8);
+	for (i = 4; i < 12; i = i + 1) ram_put(BUF + i, i[7:0]);
+	ini_wr32(BUF); ptr_wr32(6'h14, BUF + 32'd16); csr_cmd(8'h11);
+	esp_wr8(6'h00, 12); esp_wr8(6'h01, 0); esp_wr8(6'h03, 8'h90);
+	wait_irq; read_intr(intr);
+	finish_command(sts);
+	check(sts == 8'h00, "FORMAT UNIT (FmtData=1, 8-byte defect list): GOOD status");
+
+	// 3. Disk MODE SELECT (6) & (10)
+	for (i = 0; i < 16; i = i + 1) ram_put(BUF + i, 0);
+	ram_put(BUF + 3, 8);                     // 8-byte block descriptor
+	ram_put(BUF + 10, 8'h02);                // block length = 512
+	select_atn6(8'h15, 8'h10, 0, 0, 8'd12, 0);
+	wait_irq; read_intr(intr);
+	ini_wr32(BUF); ptr_wr32(6'h14, BUF + 32'd16); csr_cmd(8'h11);
+	esp_wr8(6'h00, 12); esp_wr8(6'h01, 0); esp_wr8(6'h03, 8'h90);
+	wait_irq; read_intr(intr);
+	finish_command(sts);
+	check(sts == 8'h00, "disk MODE SELECT (6) with 512B block length: GOOD status");
+
+	ram_put(BUF + 10, 8'h04);                // block length = 1024 -> reject
+	select_atn6(8'h15, 8'h10, 0, 0, 8'd12, 0);
+	wait_irq; read_intr(intr);
+	ini_wr32(BUF); ptr_wr32(6'h14, BUF + 32'd16); csr_cmd(8'h11);
+	esp_wr8(6'h00, 12); esp_wr8(6'h01, 0); esp_wr8(6'h03, 8'h90);
+	wait_irq; read_intr(intr);
+	finish_command(sts);
+	check(sts == 8'h02, "disk MODE SELECT (6) with 1024B block length: CHECK CONDITION");
+
+	for (i = 0; i < 16; i = i + 1) ram_put(BUF + i, 0);
+	ram_put(BUF + 7, 8);                     // MODE SELECT (10) bd_len = 8
+	ram_put(BUF + 14, 8'h02);                // block length = 512
+	select_atn10(8'h55, 8'h10, 0, 0, 0, 0, 0, 0, 8'd16, 0);
+	wait_irq; read_intr(intr);
+	ini_wr32(BUF); ptr_wr32(6'h14, BUF + 32'd16); csr_cmd(8'h11);
+	esp_wr8(6'h00, 16); esp_wr8(6'h01, 0); esp_wr8(6'h03, 8'h90);
+	wait_irq; read_intr(intr);
+	finish_command(sts);
+	check(sts == 8'h00, "disk MODE SELECT (10) with 512B block length: GOOD status");
+
+	// 4. MODE SENSE (10) (0x5A), page 0x08, READ DEFECT DATA (10) (0x37)
+	select_atn10(8'h5A, 0, 8'h3F, 0, 0, 0, 0, 0, 8'd68, 0);
+	wait_irq; read_intr(intr);
+	ti_dma_in(17'd68, BUF, BUF + 32'd80); read_intr(intr);
+	flush_dma_in_words(2);
+	finish_command(sts);
+	check(sts == 8'h00 && ram_byte(BUF+1) == 8'd66 && ram_byte(BUF+7) == 8'd8,
+	      "MODE SENSE (10) page 3F returns 68 bytes and GOOD status");
+
+	select_atn6(8'h1A, 0, 8'h08, 0, 8'd24, 0);
+	wait_irq; read_intr(intr);
+	ti_dma_in(17'd24, BUF, BUF + 32'd32); read_intr(intr);
+	flush_dma_in_words(2);
+	finish_command(sts);
+	check(sts == 8'h00 && ram_byte(BUF+12) == 8'h08 && ram_byte(BUF+14) == 8'h04,
+	      "MODE SENSE (6) caching page 0x08 returns WCE=1 and GOOD status");
+
+	select_atn10(8'h37, 0, 8'h15, 0, 0, 0, 0, 0, 8'd4, 0);
+	wait_irq; read_intr(intr);
+	ti_dma_in(17'd4, BUF, BUF + 32'd16); read_intr(intr);
+	flush_dma_in_words(1);
+	finish_command(sts);
+	check(sts == 8'h00 && ram_byte(BUF+1) == 8'h15 && ram_byte(BUF+2) == 0 && ram_byte(BUF+3) == 0,
+	      "READ DEFECT DATA (10) returns empty 4-byte defect header");
+
+	// 5. VERIFY (10), WRITE AND VERIFY (10), REZERO, SEEK (10), SEND DIAG, RESERVE/RELEASE, SYNC CACHE
+	select_atn10(8'h2F, 0, 0, 0, 0, 8'd4, 0, 0, 8'd8, 0);
+	wait_irq; read_intr(intr);
+	finish_command(sts);
+	check(sts == 8'h00, "VERIFY (10) BytChk=0 in range: GOOD status");
+
+	select_atn10(8'h2F, 0, 0, 0, 0, 8'd30, 0, 0, 8'd4, 0);
+	wait_irq; read_intr(intr);
+	finish_command(sts);
+	check(sts == 8'h02, "VERIFY (10) out of range: CHECK CONDITION");
+
+	select_atn10(8'h2F, 8'h02, 0, 0, 0, 8'd4, 0, 0, 8'd1, 0);
+	wait_irq; read_intr(intr);
+	ini_wr32(BUF); ptr_wr32(6'h14, BUF + 32'd512); csr_cmd(8'h11);
+	esp_wr8(6'h00, 0); esp_wr8(6'h01, 2); esp_wr8(6'h03, 8'h90);
+	wait_irq; read_intr(intr);
+	finish_command(sts);
+	check(sts == 8'h00, "VERIFY (10) BytChk=1 consumes 512B DATA OUT: GOOD status");
+
+	for (i = 0; i < 512; i = i + 1) ram_put(BUF + i, 8'h5A ^ i[7:0]);
+	select_atn10(8'h2E, 0, 0, 0, 0, 8'd3, 0, 0, 8'd1, 0);
+	wait_irq; read_intr(intr);
+	ini_wr32(BUF); ptr_wr32(6'h14, BUF + 32'd512); csr_cmd(8'h11);
+	esp_wr8(6'h00, 0); esp_wr8(6'h01, 2); esp_wr8(6'h03, 8'h90);
+	wait_irq; read_intr(intr);
+	finish_command(sts);
+	check(sts == 8'h00 && disk[3*512] == 8'h5A && disk[3*512 + 511] == (8'h5A ^ 8'hFF),
+	      "WRITE AND VERIFY (10) writes sector and returns GOOD status");
+
+	select_atn6(8'h01, 0, 0, 0, 0, 0);
+	wait_irq; read_intr(intr); finish_command(sts);
+	check(sts == 8'h00, "REZERO UNIT (0x01) on HDD: GOOD status");
+
+	select_atn10(8'h2B, 0, 0, 0, 0, 8'd10, 0, 0, 0, 0);
+	wait_irq; read_intr(intr); finish_command(sts);
+	check(sts == 8'h00, "SEEK (10) in range on HDD: GOOD status");
+
+	select_atn10(8'h2B, 0, 0, 0, 0, 8'd99, 0, 0, 0, 0);
+	wait_irq; read_intr(intr); finish_command(sts);
+	check(sts == 8'h02, "SEEK (10) out of range on HDD: CHECK CONDITION");
+
+	select_atn6(8'h1D, 8'h04, 0, 0, 8'd8, 0);
+	wait_irq; read_intr(intr);
+	ini_wr32(BUF); ptr_wr32(6'h14, BUF + 32'd16); csr_cmd(8'h11);
+	esp_wr8(6'h00, 8); esp_wr8(6'h01, 0); esp_wr8(6'h03, 8'h90);
+	wait_irq; read_intr(intr); finish_command(sts);
+	check(sts == 8'h00, "SEND DIAGNOSTIC with 8B payload: GOOD status");
+
+	select_atn6(8'h16, 0, 0, 0, 0, 0);
+	wait_irq; read_intr(intr); finish_command(sts);
+	select_atn6(8'h17, 0, 0, 0, 0, 0);
+	wait_irq; read_intr(intr); finish_command(sts);
+	check(sts == 8'h00, "RESERVE / RELEASE (6): GOOD status");
+
+	select_atn10(8'h35, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+	wait_irq; read_intr(intr); finish_command(sts);
+	check(sts == 8'h00, "SYNCHRONIZE CACHE (10) forwards flush and returns GOOD status");
+
+	// 6. Multi-sector TRANSFER PAD (0x98) with ESPCTRL_MODE_DMA=0 & single-byte 0x18
 	select_atn10(8'h28, 0, 0, 0, 0, 8'd0, 0, 0, 8'd3, 0); // READ(10) 3 sectors
 	wait_irq; read_intr(intr);
 	esp_wr8(6'h20, 8'h20);   // MODE_DMA=0 (as Mach S5CSTATE_PADDING leaves it)
@@ -2628,7 +2787,7 @@ initial begin
 	      "multi-sector DATA OUT TRANSFER PAD (0x98) with MODE_DMA=0 zero-pads 2 sectors cleanly");
 	esp_wr8(6'h20, 8'h30);
 
-	// 3. SELECT WITH ATN + DMA (0xC2), immediate MESSAGE REJECT, SET ATN + MSG_ABORT, DISCONNECT
+	// 7. SELECT WITH ATN + DMA (0xC2), immediate MESSAGE REJECT, SET ATN + MSG_ABORT, DISCONNECT
 	ram_put(BUF+0, 8'h80);
 	for (i = 1; i < 7; i = i + 1) ram_put(BUF + i, 8'h00); // TEST UNIT READY
 	ini_wr32(BUF); ptr_wr32(6'h14, BUF + 32'd16); csr_cmd(8'h11);
@@ -2641,6 +2800,8 @@ initial begin
 	check(intr == 8'h18 && (v[2:0] == 3'd3) && sts == 8'h00,
 	      "SELECT WITH ATN + DMA (0xC2) streams IDENTIFY+CDB from RAM and reaches STATUS phase");
 
+	// Extended SDTR (5 bytes) inside a 6-byte FIFO TI: target must raise PHASE_MI
+	// (MESSAGE REJECT) immediately after byte 5 without waiting for byte 6
 	esp_wr8(6'h02, 8'h80);
 	esp_wr8(6'h04, 8'h00);
 	esp_wr8(6'h03, 8'h43);   // SELECT WITH ATN AND STOP
@@ -2653,23 +2814,24 @@ initial begin
 	esp_rd8(6'h07, sts);
 	check((v[2:0] == 3'd7) && (sts[4:0] == 5'd1),
 	      "extended SDTR enters PHASE_MI (MESSAGE REJECT) immediately before trailing FIFO byte");
-	esp_wr8(6'h03, 8'h01);
-	esp_wr8(6'h03, 8'h10);
+	esp_wr8(6'h03, 8'h01);   // flush unsent 6th byte
+	esp_wr8(6'h03, 8'h10);   // receive MESSAGE REJECT byte
 	wait_irq; read_intr(intr);
 	esp_rd8(6'h02, v);
 	check(v == 8'h07, "MESSAGE REJECT byte is 0x07");
-	esp_wr8(6'h03, 8'h12);
+	esp_wr8(6'h03, 8'h12);   // message accepted -> resumes PHASE_CD
 	wait_irq; read_intr(intr);
-	esp_wr8(6'h03, 8'h27);
+	esp_wr8(6'h03, 8'h27);   // ESP DISCONNECT command (0x27)
 	wait_irq; read_intr(intr);
 	check(intr == 8'h20, "ESP DISCONNECT (0x27) cleanly disconnects with INTR_DC");
 
+	// SET ATN (0x1A) during PHASE_DI + MSG_ABORT (0x06)
 	select_atn6(8'h12, 0, 0, 0, 8'd54, 0);
 	wait_irq; read_intr(intr);
-	esp_wr8(6'h03, 8'h1A);
+	esp_wr8(6'h03, 8'h1A);   // SET ATN
 	esp_rd8(6'h04, v);
 	check(v[2:0] == 3'd6, "ESP SET ATN (0x1A) transitions target to PHASE_MO");
-	esp_wr8(6'h02, 8'h06);
+	esp_wr8(6'h02, 8'h06);   // MSG_ABORT
 	esp_wr8(6'h03, 8'h10);
 	wait_irq; read_intr(intr);
 	check(intr == 8'h20, "MSG_ABORT (0x06) aborts in-flight command and disconnects with INTR_DC");

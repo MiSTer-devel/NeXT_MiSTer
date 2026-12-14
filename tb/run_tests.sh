@@ -58,9 +58,10 @@ python3 rom2hex.py "$ROM" "$WORK/rom.hex"
 echo "== syncing the Main-served SCSI/MO code =="
 sh host/sync_main.sh "$WORK/host" || exit 1
 HOSTSRC="host/next_host_dpi.cpp host/shim_impl.cpp \
-         $WORK/host/support/next/next_scsi.cpp $WORK/host/support/next/next_cdrom.cpp \
-         $WORK/host/support/next/next_cdrom_resp.cpp $WORK/host/support/next/next_cdrom_play.cpp \
-         $WORK/host/support/next/next_mo.cpp $WORK/host/support/next/next_rs.cpp"
+         $WORK/host/support/next/next_scsi.cpp $WORK/host/support/next/next_disk.cpp \
+         $WORK/host/support/next/next_cdrom.cpp $WORK/host/support/next/next_cdrom_resp.cpp \
+         $WORK/host/support/next/next_cdrom_play.cpp $WORK/host/support/next/next_mo.cpp \
+         $WORK/host/support/next/next_rs.cpp"
 HOSTINC="-CFLAGS -I$(pwd)/$WORK/host"
 echo "== building the native host test =="
 g++ -O1 -Wall -I"$WORK/host" -o "$WORK/host/test_next_host" host/test_next_host.cpp host/shim_impl.cpp \

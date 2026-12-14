@@ -57,7 +57,7 @@ extern "C" void host_exec(int slot, int lba, int sz)
 {
 	uint32_t l = (uint32_t)lba;
 	if (sz < 0 || sz > (int)sizeof(hbuf)) return;
-	if (slot == NEXT_CDROM_SLOT && l >= NEXT_WIN_BASE) next_cdrom_command(l, hbuf, sz);
+	if (slot == NEXT_CDROM_SLOT && l >= NEXT_WIN_BASE) next_scsi_window_cmd(l, hbuf, sz);
 	else if (slot == NEXT_MO_SLOT && l >= NEXT_WIN_BASE)
 	{
 		next_mo_command(l, hbuf, sz);
