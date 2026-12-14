@@ -2329,6 +2329,8 @@ module ap040_fp_regfile
 
 (* ramstyle = "MLAB, no_rw_check" *) reg [79:0] bank_a [0:7];
 (* ramstyle = "MLAB, no_rw_check" *) reg [79:0] bank_b [0:7];
+// Defer MLAB writes by one ce cycle and bypass same-address reads combinationally
+// (matching ap040_regfile.v) to avoid Cyclone V MLAB async read-during-write hazards.
 reg        pend_we = 1'b0;
 reg  [2:0] pend_waddr = 3'd0;
 reg [79:0] pend_wdata = 80'd0;

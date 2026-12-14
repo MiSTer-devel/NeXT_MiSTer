@@ -855,6 +855,9 @@ reg        m16_rd_done;
 reg  [7:0] rst_cnt;
 reg        fault_r;
 reg  [2:0] fc_r;
+// Deferred CCR (sr[4:0]) commit for DK_MEM memory-destination ALU/shift/rotate
+// instructions: hold the new flags until the store's final d_ack so a write or
+// COW page fault stacks the pre-instruction CCR required for instruction restart.
 reg        mwr_fl_pend;
 reg  [4:0] mwr_fl;
 

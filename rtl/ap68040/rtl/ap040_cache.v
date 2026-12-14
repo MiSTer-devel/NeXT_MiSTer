@@ -461,6 +461,9 @@ always @(posedge clk) begin
 		if (ce && cst == C_LOOK && !look_hit) fill_snooped <= 0;
 		if ((cst == C_FILL || cst == C_TAGW) && snoop_fill_row)
 			fill_snooped <= 1;
+		// Track DMA snoops hitting the active lookup row across store_lookup_accept
+		// and C_PASS as well as loads: Cyclone V M10Ks return DONT_CARE on Port A when
+		// Port B writes the same ctag_ram row, which must not trigger a store-hit merge.
 		if (ce && (rd_accept || store_lookup_accept)) look_snooped <= 0;
 		if ((rd_accept || store_lookup_accept || cst == C_LOOK ||
 		     (cst == C_PASS && pass_store_chk)) && snoop_look_row)
@@ -921,6 +924,7 @@ always @(posedge clk) begin
 			C_IDLE: begin
 				if (!c_req) err_hold <= 0;
 				if (cinv_req && !cinv_done) begin
+					// CINV NC / CPUSH NC select neither cache bank; retire as a no-op.
 					if (!cinv_ic && !cinv_dc) begin
 						cinv_done <= 1;
 					end
