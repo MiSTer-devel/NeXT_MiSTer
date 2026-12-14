@@ -397,6 +397,30 @@ reg  [7:0] dma_wbyte;
 // default and duplicates inlined task logic if called from multiple FSM arms.
 reg        do_sink_step, do_cdb_step, do_start_cmd;
 reg  [7:0] sink_step_byte, cdb_step_byte, start_cmd_val;
+reg        sn_we, sn_info_we, sn_val;
+reg  [7:0] sn_code;
+reg [31:0] sn_info;
+
+task automatic set_sense_noinfo;
+	input [7:0] code;
+	begin
+		sn_we      = 1'b1;
+		sn_code    = code;
+		sn_val     = 1'b0;
+		sn_info_we = 1'b0;
+	end
+endtask
+
+task automatic set_sense_lba;
+	input [31:0] info;
+	begin
+		sn_we      = 1'b1;
+		sn_code    = SC_INVALID_LBA;
+		sn_val     = 1'b1;
+		sn_info_we = 1'b1;
+		sn_info    = info;
+	end
+endtask
 
 // DMA pacing, matching the reference emulator: the first memory pass
 // of a transfer waits a seek/sector time, and after every channel
@@ -526,35 +550,42 @@ assign sd_buff_din = db_q;
 // response byte tables
 //----------------------------------------------------------------------------
 
-function automatic [7:0] sense_byte;
-	input [7:0] i;
-	begin
-		case (i)
-			8'd0: sense_byte = sense_valid[t_uidx] ? 8'hF0 : 8'h70;
-			8'd2: sense_byte = {4'd0, key_of(sense_code[t_uidx])};
-			8'd3: sense_byte = sense_valid[t_uidx] ? sense_info[t_uidx][31:24] : 8'h00;
-			8'd4: sense_byte = sense_valid[t_uidx] ? sense_info[t_uidx][23:16] : 8'h00;
-			8'd5: sense_byte = sense_valid[t_uidx] ? sense_info[t_uidx][15:8]  : 8'h00;
-			8'd6: sense_byte = sense_valid[t_uidx] ? sense_info[t_uidx][7:0]   : 8'h00;
-			8'd7: sense_byte = 8'd14;
-			8'd12: sense_byte = sense_code[t_uidx];
-			default: sense_byte = 8'h00;
-		endcase
-	end
-endfunction
+wire        cur_sv = sense_valid[t_uidx];
+wire  [7:0] cur_sc = sense_code[t_uidx];
+wire [31:0] cur_si = sense_info[t_uidx];
 
 function automatic [3:0] key_of;
 	input [7:0] code;
 	begin
-		case (code)
-			SC_NO_ERROR:      key_of = 4'h0;  // no sense
-			8'h04, SC_NOT_READY:
-			                  key_of = 4'h2;  // not ready
-			8'h03, SC_INVALID_CMD, SC_INVALID_LBA, SC_INVALID_CDB,
-			SC_INVALID_LUN, SC_SAVE_UNSUPP:
-			                  key_of = 4'h5;  // illegal request
-			SC_WRITE_PROTECT: key_of = 4'h7;  // data protect
-			default:          key_of = 4'h4;  // hardware error
+		if (code == SC_NO_ERROR)
+			key_of = 4'h0;  // no sense
+		else if (code == 8'h04 || code == SC_NOT_READY)
+			key_of = 4'h2;  // not ready
+		else if (code == SC_WRITE_PROTECT)
+			key_of = 4'h7;  // data protect
+		else if (code == 8'h03 || code == SC_INVALID_CMD || code == SC_INVALID_LBA ||
+		         code == SC_INVALID_CDB || code == SC_INVALID_LUN || code == SC_SAVE_UNSUPP)
+			key_of = 4'h5;  // illegal request
+		else
+			key_of = 4'h4;  // hardware error
+	end
+endfunction
+
+function automatic [7:0] sense_byte;
+	input [7:0] i;
+	begin
+		if (i[7:4] != 4'd0)
+			sense_byte = 8'h00;
+		else case (i[3:0])
+			4'd0:  sense_byte = cur_sv ? 8'hF0 : 8'h70;
+			4'd2:  sense_byte = {4'd0, key_of(cur_sc)};
+			4'd3:  sense_byte = cur_sv ? cur_si[31:24] : 8'h00;
+			4'd4:  sense_byte = cur_sv ? cur_si[23:16] : 8'h00;
+			4'd5:  sense_byte = cur_sv ? cur_si[15:8]  : 8'h00;
+			4'd6:  sense_byte = cur_sv ? cur_si[7:0]   : 8'h00;
+			4'd7:  sense_byte = 8'd14;
+			4'd12: sense_byte = cur_sc;
+			default: sense_byte = 8'h00;
 		endcase
 	end
 endfunction
@@ -762,8 +793,7 @@ task automatic sink_consume;
 					else if (msel_bd_idx == 3'd7) begin
 						if ({msel_blen, v} != 24'd0 && {msel_blen, v} != 24'd512) begin
 							t_status <= STAT_CHECK_COND;
-							sense_code[t_uidx] <= SC_INVALID_CDB;
-							sense_valid[t_uidx] <= 0;
+							set_sense_noinfo(SC_INVALID_CDB);
 						end
 					end
 					msel_bd_idx <= msel_bd_idx + 1'd1;
@@ -843,9 +873,11 @@ task automatic message_receive;
 			else if (v == 8'h06 || v == 8'h0C) begin
 				abort_cmd = 1;
 				if (v == 8'h0C) begin
-					sense_code[t_uidx] <= SC_NO_ERROR;
-					sense_valid[t_uidx] <= 0;
-					sense_info[t_uidx] <= 0;
+					sn_we      = 1'b1;
+					sn_code    = SC_NO_ERROR;
+					sn_val     = 1'b0;
+					sn_info_we = 1'b1;
+					sn_info    = 32'd0;
 				end
 			end
 			else if (v != 8'h08 && v != 8'h07) reject = 1;
@@ -1204,6 +1236,11 @@ always @(posedge clk) begin
 	do_start_cmd = 0;
 	start_cmd_val = 0;
 	irq_req = IRQ_NONE;
+	sn_we = 0;
+	sn_info_we = 0;
+	sn_val = 0;
+	sn_code = SC_NO_ERROR;
+	sn_info = 32'd0;
 	if (reset) begin
 		for (sk = 0; sk < N_UNITS; sk = sk + 1) begin
 			sense_code[sk] <= SC_NO_ERROR;
@@ -1413,8 +1450,7 @@ always @(posedge clk) begin
 					           ((cmd_lun != 3'd0) ? 32'h0008_0000 : 32'd0) | 32'h1200;
 					win_alloc <= {2'd0, cdb4};
 					buf_disk <= 0;
-					sense_code[t_uidx] <= SC_NO_ERROR;
-					sense_valid[t_uidx] <= 0;
+					set_sense_noinfo(SC_NO_ERROR);
 					xst <= X_WIN_GO;
 				end
 				8'h03: begin                 // REQUEST SENSE (lun independent)
@@ -1430,31 +1466,27 @@ always @(posedge clk) begin
 				default: begin
 					if (cmd_lun != 3'd0) begin
 						t_status <= STAT_CHECK_COND;
-						sense_code[t_uidx] <= SC_INVALID_LUN;
-						sense_valid[t_uidx] <= 0;
+						set_sense_noinfo(SC_INVALID_LUN);
 						phase <= PHASE_ST;
 					end
 					else if (t_ejected && cdb0 != 8'h1A && cdb0 != 8'h5A && cdb0 != 8'h1B && cdb0 != 8'h1E) begin
 						// no medium: TEST UNIT READY, the reads, the CD
 						// audio commands all report NOT READY
 						t_status <= STAT_CHECK_COND;
-						sense_code[t_uidx] <= SC_NOT_READY;
-						sense_valid[t_uidx] <= 0;
+						set_sense_noinfo(SC_NOT_READY);
 						phase <= PHASE_ST;
 					end
 					else case (cdb0)
 						8'h00: begin         // TEST UNIT READY
 							t_status <= STAT_GOOD;
-							sense_code[t_uidx] <= SC_NO_ERROR;
-							sense_valid[t_uidx] <= 0;
+							set_sense_noinfo(SC_NO_ERROR);
 							phase <= PHASE_ST;
 						end
 						8'h25: begin         // READ CAPACITY
 							win_lba <= WIN_RESP | {8'd0, 1'b0, t_unit, 20'd0} | 32'h2500;
 							win_alloc <= 10'd8;
 							buf_disk <= 0;
-							sense_code[t_uidx] <= SC_NO_ERROR;
-							sense_valid[t_uidx] <= 0;
+							set_sense_noinfo(SC_NO_ERROR);
 							xst <= X_WIN_GO;
 						end
 						8'h08, 8'h28: begin  // READ (6) / READ (10)
@@ -1464,8 +1496,7 @@ always @(posedge clk) begin
 							buf_pos <= 0;
 							buf_limit <= 0;
 							t_status <= STAT_GOOD;
-							sense_code[t_uidx] <= SC_NO_ERROR;
-							sense_valid[t_uidx] <= 0;
+							set_sense_noinfo(SC_NO_ERROR);
 							phase <= PHASE_DI;
 							read_sector(2'd0);
 						end
@@ -1474,14 +1505,12 @@ always @(posedge clk) begin
 							blockcounter <= (cdb0 == 8'h0A) ? cnt6 : cnt10;
 							if (disk_ro || t_is_cd) begin
 								t_status <= STAT_CHECK_COND;
-								sense_code[t_uidx] <= t_is_cd ? SC_INVALID_CMD : SC_WRITE_PROTECT;
-								sense_valid[t_uidx] <= 0;
+								set_sense_noinfo(t_is_cd ? SC_INVALID_CMD : SC_WRITE_PROTECT);
 								phase <= PHASE_ST;
 							end
 							else begin
 								t_status <= STAT_GOOD;
-								sense_code[t_uidx] <= SC_NO_ERROR;
-								sense_valid[t_uidx] <= 0;
+								set_sense_noinfo(SC_NO_ERROR);
 								buf_disk <= 1;
 								buf_pos <= 0;
 								if (cdb0 != 8'h0A && cnt10 == 0) begin
@@ -1497,9 +1526,7 @@ always @(posedge clk) begin
 						8'h1A, 8'h5A: begin  // MODE SENSE (6) / MODE SENSE (10)
 							if (cdb2[7:6] == 2'd1 || cdb2[7:6] == 2'd3) begin
 								t_status <= STAT_CHECK_COND;
-								sense_code[t_uidx] <= (cdb2[7:6] == 2'd3) ?
-								                          SC_SAVE_UNSUPP : SC_INVALID_CDB;
-								sense_valid[t_uidx] <= 0;
+								set_sense_noinfo((cdb2[7:6] == 2'd3) ? SC_SAVE_UNSUPP : SC_INVALID_CDB);
 								phase <= PHASE_ST;
 							end
 							else begin
@@ -1509,16 +1536,14 @@ always @(posedge clk) begin
 								win_alloc <= (cdb0 == 8'h1A) ? {2'd0, cdb4} :
 								             (cnt10 > 16'd512) ? 10'd512 : cnt10[9:0];
 								buf_disk <= 0;
-								sense_code[t_uidx] <= SC_NO_ERROR;
-								sense_valid[t_uidx] <= 0;
+								set_sense_noinfo(SC_NO_ERROR);
 								xst <= X_WIN_GO;
 							end
 						end
 						8'h43: begin         // READ TOC (CD-ROM only)
 							if (!t_is_cd) begin
 								t_status <= STAT_CHECK_COND;
-								sense_code[t_uidx] <= SC_INVALID_CMD;
-								sense_valid[t_uidx] <= 0;
+								set_sense_noinfo(SC_INVALID_CMD);
 								phase <= PHASE_ST;
 							end
 							else begin
@@ -1530,16 +1555,14 @@ always @(posedge clk) begin
 								           32'h4300 | {24'd0, cdb6};
 								win_alloc <= ({cdb7, cdb8} > 16'd512) ? 10'd512 : {cdb7[1:0], cdb8};
 								buf_disk <= 0;
-								sense_code[t_uidx] <= SC_NO_ERROR;
-								sense_valid[t_uidx] <= 0;
+								set_sense_noinfo(SC_NO_ERROR);
 								xst <= X_WIN_GO;
 							end
 						end
 						8'h42: begin         // READ SUB-CHANNEL (CD-ROM only)
 							if (!t_is_cd) begin
 								t_status <= STAT_CHECK_COND;
-								sense_code[t_uidx] <= SC_INVALID_CMD;
-								sense_valid[t_uidx] <= 0;
+								set_sense_noinfo(SC_INVALID_CMD);
 								phase <= PHASE_ST;
 							end
 							else begin
@@ -1549,8 +1572,7 @@ always @(posedge clk) begin
 								           32'h4200 | {24'd0, cdb3};
 								win_alloc <= ({cdb7, cdb8} > 16'd512) ? 10'd512 : {cdb7[1:0], cdb8};
 								buf_disk <= 0;
-								sense_code[t_uidx] <= SC_NO_ERROR;
-								sense_valid[t_uidx] <= 0;
+								set_sense_noinfo(SC_NO_ERROR);
 								xst <= X_WIN_GO;
 							end
 						end
@@ -1558,8 +1580,7 @@ always @(posedge clk) begin
 						8'h45, 8'h47, 8'h48, 8'h4B, 8'h4E, 8'hA5: begin
 							if (!t_is_cd) begin
 								t_status <= STAT_CHECK_COND;
-								sense_code[t_uidx] <= SC_INVALID_CMD;
-								sense_valid[t_uidx] <= 0;
+								set_sense_noinfo(SC_INVALID_CMD);
 								phase <= PHASE_ST;
 							end
 							else begin
@@ -1567,8 +1588,7 @@ always @(posedge clk) begin
 								fwd_ret <= X_POSTCMD;
 								fill_idx <= 0;
 								t_status <= STAT_GOOD;
-								sense_code[t_uidx] <= SC_NO_ERROR;
-								sense_valid[t_uidx] <= 0;
+								set_sense_noinfo(SC_NO_ERROR);
 								phase <= PHASE_ST;
 								xst <= X_CMD_FILL;
 							end
@@ -1582,23 +1602,19 @@ always @(posedge clk) begin
 								fwd_ret <= X_POSTCMD;
 								fill_idx <= 0;
 								t_status <= STAT_GOOD;
-								sense_code[t_uidx] <= SC_NO_ERROR;
-								sense_valid[t_uidx] <= 0;
+								set_sense_noinfo(SC_NO_ERROR);
 								phase <= PHASE_ST;
 								xst <= X_CMD_FILL;
 							end
 							else if (cdb0 != 8'h01 && seek_lba >= img_blocks) begin
 								t_status <= STAT_CHECK_COND;
-								sense_code[t_uidx] <= SC_INVALID_LBA;
-								sense_valid[t_uidx] <= 1;
-								sense_info[t_uidx] <= seek_lba;
+								set_sense_lba(seek_lba);
 								phase <= PHASE_ST;
 							end
 							else begin
 								lba <= seek_lba;
 								t_status <= STAT_GOOD;
-								sense_code[t_uidx] <= SC_NO_ERROR;
-								sense_valid[t_uidx] <= 0;
+								set_sense_noinfo(SC_NO_ERROR);
 								phase <= PHASE_ST;
 							end
 						end
@@ -1608,8 +1624,7 @@ always @(posedge clk) begin
 							if (t_is_cd && cdb0 == 8'h15) begin
 								win_lba <= WIN_CMD | {8'd0, 1'b0, t_unit, 20'd0} | 32'h1500;
 								t_status <= STAT_GOOD;
-								sense_code[t_uidx] <= SC_NO_ERROR;
-								sense_valid[t_uidx] <= 0;
+								set_sense_noinfo(SC_NO_ERROR);
 								buf_disk <= 0;
 								buf_pos <= 0;
 								if (cdb4 == 0) begin
@@ -1626,14 +1641,12 @@ always @(posedge clk) begin
 							end
 							else if (t_is_cd) begin
 								t_status <= STAT_CHECK_COND;
-								sense_code[t_uidx] <= SC_INVALID_CMD;
-								sense_valid[t_uidx] <= 0;
+								set_sense_noinfo(SC_INVALID_CMD);
 								phase <= PHASE_ST;
 							end
 							else begin
 								t_status <= STAT_GOOD;
-								sense_code[t_uidx] <= SC_NO_ERROR;
-								sense_valid[t_uidx] <= 0;
+								set_sense_noinfo(SC_NO_ERROR);
 								buf_disk <= 0;
 								if (plen == 16'd0) phase <= PHASE_ST;
 								else begin
@@ -1654,27 +1667,23 @@ always @(posedge clk) begin
 						8'h07: begin         // REASSIGN BLOCKS: reference no-op
 							if (t_is_cd) begin
 								t_status <= STAT_CHECK_COND;
-								sense_code[t_uidx] <= SC_INVALID_CMD;
-								sense_valid[t_uidx] <= 0;
+								set_sense_noinfo(SC_INVALID_CMD);
 								phase <= PHASE_ST;
 							end
 							else if (disk_ro) begin
 								t_status <= STAT_CHECK_COND;
-								sense_code[t_uidx] <= SC_WRITE_PROTECT;
-								sense_valid[t_uidx] <= 0;
+								set_sense_noinfo(SC_WRITE_PROTECT);
 								phase <= PHASE_ST;
 							end
 							else begin
 								t_status <= STAT_GOOD;
-								sense_code[t_uidx] <= SC_NO_ERROR;
-								sense_valid[t_uidx] <= 0;
+								set_sense_noinfo(SC_NO_ERROR);
 								phase <= PHASE_ST;
 							end
 						end
 						8'h1B: begin         // START/STOP (ship); the CD-ROM's stops audio
 							t_status <= STAT_GOOD;
-							sense_code[t_uidx] <= SC_NO_ERROR;
-							sense_valid[t_uidx] <= 0;
+							set_sense_noinfo(SC_NO_ERROR);
 							phase <= PHASE_ST;
 							// LoEj: stop ejects the medium, start loads it again
 							if (t_is_cd && cdb4[1]) begin
@@ -1691,33 +1700,28 @@ always @(posedge clk) begin
 						end
 						8'h1E: begin         // PREVENT ALLOW MEDIUM REMOVAL: accepted, no lock
 							t_status <= STAT_GOOD;
-							sense_code[t_uidx] <= SC_NO_ERROR;
-							sense_valid[t_uidx] <= 0;
+							set_sense_noinfo(SC_NO_ERROR);
 							phase <= PHASE_ST;
 						end
 						8'h04: begin         // FORMAT UNIT (supports FmtData=1 defect list header + entries)
 							if (t_is_cd) begin
 								t_status <= STAT_CHECK_COND;
-								sense_code[t_uidx] <= SC_INVALID_CMD;
-								sense_valid[t_uidx] <= 0;
+								set_sense_noinfo(SC_INVALID_CMD);
 								phase <= PHASE_ST;
 							end
 							else if (disk_ro) begin
 								t_status <= STAT_CHECK_COND;
-								sense_code[t_uidx] <= SC_WRITE_PROTECT;
-								sense_valid[t_uidx] <= 0;
+								set_sense_noinfo(SC_WRITE_PROTECT);
 								phase <= PHASE_ST;
 							end
 							else if (!cdb1[4] && cdb1[3]) begin
 								t_status <= STAT_CHECK_COND;
-								sense_code[t_uidx] <= SC_INVALID_CDB;
-								sense_valid[t_uidx] <= 0;
+								set_sense_noinfo(SC_INVALID_CDB);
 								phase <= PHASE_ST;
 							end
 							else if (cdb1[4]) begin
 								t_status <= STAT_GOOD;
-								sense_code[t_uidx] <= SC_NO_ERROR;
-								sense_valid[t_uidx] <= 0;
+								set_sense_noinfo(SC_NO_ERROR);
 								buf_disk <= 0;
 								do_sink <= 1;
 								fmt_hdr <= 1;
@@ -1729,8 +1733,7 @@ always @(posedge clk) begin
 							end
 							else begin
 								t_status <= STAT_GOOD;
-								sense_code[t_uidx] <= SC_NO_ERROR;
-								sense_valid[t_uidx] <= 0;
+								set_sense_noinfo(SC_NO_ERROR);
 								phase <= PHASE_ST;
 							end
 						end
@@ -1741,15 +1744,12 @@ always @(posedge clk) begin
 							v_cnt = (cdb0 == 8'h13) ? cnt6 : cnt10;
 							if (v_cnt != 0 && ({1'b0, v_lba} + {17'd0, v_cnt} > {1'b0, img_blocks})) begin
 								t_status <= STAT_CHECK_COND;
-								sense_code[t_uidx] <= SC_INVALID_LBA;
-								sense_valid[t_uidx] <= 1;
-								sense_info[t_uidx] <= (v_lba >= img_blocks) ? v_lba : img_blocks;
+								set_sense_lba((v_lba >= img_blocks) ? v_lba : img_blocks);
 								phase <= PHASE_ST;
 							end
 							else if (cdb1[1] && v_cnt != 0) begin
 								t_status <= STAT_GOOD;
-								sense_code[t_uidx] <= SC_NO_ERROR;
-								sense_valid[t_uidx] <= 0;
+								set_sense_noinfo(SC_NO_ERROR);
 								buf_disk <= 0;
 								do_sink <= 1;
 								fmt_hdr <= 0;
@@ -1760,31 +1760,27 @@ always @(posedge clk) begin
 							end
 							else begin
 								t_status <= STAT_GOOD;
-								sense_code[t_uidx] <= SC_NO_ERROR;
-								sense_valid[t_uidx] <= 0;
+								set_sense_noinfo(SC_NO_ERROR);
 								phase <= PHASE_ST;
 							end
 						end
 						8'h37: begin         // READ DEFECT DATA (10)
 							if (t_is_cd) begin
 								t_status <= STAT_CHECK_COND;
-								sense_code[t_uidx] <= SC_INVALID_CMD;
-								sense_valid[t_uidx] <= 0;
+								set_sense_noinfo(SC_INVALID_CMD);
 								phase <= PHASE_ST;
 							end
 							else begin
 								win_lba <= WIN_RESP | {8'd0, 1'b0, t_unit, 20'd0} | 32'h3700 | {24'd0, cdb2};
 								win_alloc <= (cnt10 > 16'd512) ? 10'd512 : cnt10[9:0];
 								buf_disk <= 0;
-								sense_code[t_uidx] <= SC_NO_ERROR;
-								sense_valid[t_uidx] <= 0;
+								set_sense_noinfo(SC_NO_ERROR);
 								xst <= X_WIN_GO;
 							end
 						end
 						8'h1D: begin         // SEND DIAGNOSTIC
 							t_status <= STAT_GOOD;
-							sense_code[t_uidx] <= SC_NO_ERROR;
-							sense_valid[t_uidx] <= 0;
+							set_sense_noinfo(SC_NO_ERROR);
 							buf_disk <= 0;
 							if ({cdb3, cdb4} == 16'd0) phase <= PHASE_ST;
 							else begin
@@ -1798,14 +1794,12 @@ always @(posedge clk) begin
 						end
 						8'h16, 8'h17: begin  // RESERVE (6) / RELEASE (6)
 							t_status <= STAT_GOOD;
-							sense_code[t_uidx] <= SC_NO_ERROR;
-							sense_valid[t_uidx] <= 0;
+							set_sense_noinfo(SC_NO_ERROR);
 							phase <= PHASE_ST;
 						end
 						8'h35: begin         // SYNCHRONIZE CACHE (10): flush Main write buffer
 							t_status <= STAT_GOOD;
-							sense_code[t_uidx] <= SC_NO_ERROR;
-							sense_valid[t_uidx] <= 0;
+							set_sense_noinfo(SC_NO_ERROR);
 							phase <= PHASE_ST;
 							if (!t_is_cd) begin
 								win_lba <= WIN_CMD | {8'd0, 1'b0, t_unit, 20'd0} | 32'h3500;
@@ -1816,8 +1810,7 @@ always @(posedge clk) begin
 						end
 						default: begin       // unknown command
 							t_status <= STAT_CHECK_COND;
-							sense_code[t_uidx] <= SC_INVALID_CMD;
-							sense_valid[t_uidx] <= 0;
+							set_sense_noinfo(SC_INVALID_CMD);
 							phase <= PHASE_ST;
 						end
 					endcase
@@ -1866,8 +1859,7 @@ always @(posedge clk) begin
 			buf_pos <= 0;
 			if (win_len == 0) begin
 				t_status <= STAT_CHECK_COND;
-				sense_code[t_uidx] <= SC_INVALID_CDB;
-				sense_valid[t_uidx] <= 0;
+				set_sense_noinfo(SC_INVALID_CDB);
 				phase <= PHASE_ST;
 			end
 			else begin
@@ -1945,9 +1937,7 @@ always @(posedge clk) begin
 			end
 			else begin
 				t_status <= STAT_CHECK_COND;
-				sense_code[t_uidx] <= SC_INVALID_LBA;
-				sense_valid[t_uidx] <= 1;
-				sense_info[t_uidx] <= lba;
+				set_sense_lba(lba);
 				phase <= PHASE_ST;
 				xst <= (rd_ret == 2'd1 || rd_ret == 2'd3) ?
 				       ((dma_control[4] || pad_mode) ? X_DI_CHK : X_FDI_CHK) :
@@ -1971,8 +1961,7 @@ always @(posedge clk) begin
 				buf_pos <= 0;
 				buf_limit <= 10'd512;
 				t_status <= STAT_GOOD;
-				sense_code[t_uidx] <= SC_NO_ERROR;
-				sense_valid[t_uidx] <= 0;
+				set_sense_noinfo(SC_NO_ERROR);
 				lba <= lba + 1'd1;
 				blockcounter <= blockcounter - 1'd1;
 				xst <= (rd_ret == 2'd1 || rd_ret == 2'd3) ?
@@ -1990,9 +1979,7 @@ always @(posedge clk) begin
 			end
 			else begin
 				t_status <= STAT_CHECK_COND;
-				sense_code[t_uidx] <= SC_INVALID_LBA;
-				sense_valid[t_uidx] <= 1;
-				sense_info[t_uidx] <= lba;
+				set_sense_lba(lba);
 				phase <= PHASE_ST;
 				xst <= pad_mode ? X_DO_CHK :
 				       (!mode_dma || !dma_control[4] || fifoflags != 0) ? X_FDO : X_DO_CHK;
@@ -2011,8 +1998,7 @@ always @(posedge clk) begin
 			if (!sd_ack) begin
 				buf_pos <= 0;
 				t_status <= STAT_GOOD;
-				sense_code[t_uidx] <= SC_NO_ERROR;
-				sense_valid[t_uidx] <= 0;
+				set_sense_noinfo(SC_NO_ERROR);
 				lba <= lba + 1'd1;
 				blockcounter <= blockcounter - 1'd1;
 				if (blockcounter == 16'd1) phase <= PHASE_ST;
@@ -2140,9 +2126,7 @@ always @(posedge clk) begin
 				if (!buf_disk || blockcounter == 0) phase <= PHASE_ST;
 				else if (!lba_in_range) begin
 					t_status <= STAT_CHECK_COND;
-					sense_code[t_uidx] <= SC_INVALID_LBA;
-					sense_valid[t_uidx] <= 1;
-					sense_info[t_uidx] <= lba;
+					set_sense_lba(lba);
 					phase <= PHASE_ST;
 				end
 			end
@@ -2442,9 +2426,7 @@ always @(posedge clk) begin
 					if (!buf_disk || blockcounter == 0) phase <= PHASE_ST;
 					else if (!lba_in_range) begin
 						t_status <= STAT_CHECK_COND;
-						sense_code[t_uidx] <= SC_INVALID_LBA;
-						sense_valid[t_uidx] <= 1;
-						sense_info[t_uidx] <= lba;
+						set_sense_lba(lba);
 						phase <= PHASE_ST;
 					end
 				end
@@ -2628,9 +2610,7 @@ always @(posedge clk) begin
 						// as it returns this last byte, so an end crossing
 						// becomes visible before software issues another TI.
 						t_status <= STAT_CHECK_COND;
-						sense_code[t_uidx] <= SC_INVALID_LBA;
-						sense_valid[t_uidx] <= 1;
-						sense_info[t_uidx] <= lba;
+						set_sense_lba(lba);
 						phase <= PHASE_ST;
 					end
 				end
@@ -2771,6 +2751,12 @@ always @(posedge clk) begin
 					dma_buf_limit <= {1'b0, wdata[3:0]};
 				end
 			end
+		end
+
+		if (sn_we) begin
+			sense_code[t_uidx]  <= sn_code;
+			sense_valid[t_uidx] <= sn_val;
+			if (sn_info_we) sense_info[t_uidx] <= sn_info;
 		end
 
 		// SCSI_Insert(): sense belongs to the medium in the selected slot,
