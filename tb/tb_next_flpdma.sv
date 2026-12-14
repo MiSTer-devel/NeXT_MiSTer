@@ -408,6 +408,35 @@ initial begin
 	         scsi.d_next, scsi.d_limit, stray_wr, overrun);
 	check(stray_wr == 0, "an unaligned limit is never written past");
 	check(overrun == 0,  "next never walks past an unaligned limit");
+	check(!scsi.flp_active && scsi.xst == 0,
+	      "floppy ST1_OR overrun releases flp_active and returns shared DMA to idle");
+
+	// Drain result bytes (ST1 bit 4 = ST1_OR) and verify handover + subsequent
+	// transfer succeed without hard_reset (regression for flp_active poison).
+	frd(4'h5, v);
+	frd(4'h5, v);
+	check(v[4], "overrun result reports ST1_OR");
+	for (i = 2; i < 7; i = i + 1) frd(4'h5, v);
+	fwr(4'h8, 8'h00);            // release CTRL_82077 back to SCSI
+	repeat (4) @(posedge clk);
+	check(!flp_select && !scsi.flp_active, "releasing CTRL_82077 leaves flp_active clear");
+
+	win_lo = BUF; win_hi = BUF + 32'd512;
+	for (i = 0; i < 128; i = i + 1) ram[(BUF >> 2) + i] = 32'hDEADBEEF;
+	ptr_wr32(6'h10, BUF);
+	ptr_wr32(6'h14, BUF + 32'd512);
+	csr_cmd(8'h11);
+	fwr(4'h8, 8'h40);
+	fwr(4'h5, 8'h46);
+	fwr(4'h5, 8'h00); fwr(4'h5, 8'h00); fwr(4'h5, 8'h00);
+	fwr(4'h5, 8'h02); fwr(4'h5, 8'h02); fwr(4'h5, 8'h02);
+	fwr(4'h5, 8'h1B); fwr(4'h5, 8'hFF);
+	waited = 0;
+	while (!int_floppy && waited < 2000000) begin @(posedge clk); waited = waited + 1; end
+	bad = 0;
+	for (i = 0; i < 512; i = i + 1)
+		if (ram_byte(BUF + i) !== pat(1, i)) bad = bad + 1;
+	check(int_floppy && bad == 0, "subsequent sector DMA works cleanly after overrun recovery");
 
 	if (errors == 0) $display("ALL PASS");
 	else             $display("%0d FAILURES", errors);
