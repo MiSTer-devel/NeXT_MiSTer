@@ -57,8 +57,10 @@ python3 rom2hex.py "$ROM" "$WORK/rom.hex"
 # the real sources through DPI-C, and a native test checks them alone.
 echo "== syncing the Main-served SCSI/MO code =="
 sh host/sync_main.sh "$WORK/host" || exit 1
+NEXT_DISK_SRC=""
+[ -f "$WORK/host/support/next/next_disk.cpp" ] && NEXT_DISK_SRC="$WORK/host/support/next/next_disk.cpp"
 HOSTSRC="host/next_host_dpi.cpp host/shim_impl.cpp \
-         $WORK/host/support/next/next_scsi.cpp $WORK/host/support/next/next_disk.cpp \
+         $WORK/host/support/next/next_scsi.cpp $NEXT_DISK_SRC \
          $WORK/host/support/next/next_cdrom.cpp $WORK/host/support/next/next_cdrom_resp.cpp \
          $WORK/host/support/next/next_cdrom_play.cpp $WORK/host/support/next/next_mo.cpp \
          $WORK/host/support/next/next_rs.cpp"

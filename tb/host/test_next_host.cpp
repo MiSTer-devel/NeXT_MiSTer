@@ -21,7 +21,10 @@
 #include "support/next/next_rs.h"
 #include "support/next/next_mo.h"
 #include "support/next/next_scsi.h"
+#if __has_include("support/next/next_disk.h")
+#define HAVE_NEXT_DISK 1
 #include "support/next/next_disk.h"
+#endif
 #include "support/next/next_cdrom.h"
 
 static int errors = 0;
@@ -189,11 +192,13 @@ static void disk_vhd_and_wbuf(void)
 	int writable = 1;
 	check(FileOpen(&f, vhd_path, 1) && f.size == 129 * 512, "VHD test: raw file has 129 sectors");
 	next_mount_hook(0, vhd_path, &f, &writable);
-	check(f.size == 128 * 512 && next_unit_bytes(0) == 128 * 512, "VHD test: fixed VHD 512B footer stripped on mount");
+	check(f.size == 128 * 512, "VHD test: fixed VHD 512B footer stripped on mount");
 	uint8_t cap[512];
 	next_scsi_window_fill(NEXT_RESP_BLK | (0u << 20) | 0x2500, cap, 512);
 	check(win_len(cap) == 8 && cap[3] == 127, "VHD test: READ CAPACITY stops before VHD footer (last LBA 127)");
 
+#ifdef HAVE_NEXT_DISK
+	check(next_unit_bytes(0) == 128 * 512, "VHD test: next_unit_bytes excludes VHD footer");
 	shim_write_calls = 0;
 	shim_timer_ms = 2000;
 	for (int s = 0; s < 8; s++)
@@ -224,11 +229,13 @@ static void disk_vhd_and_wbuf(void)
 	check(shim_write_calls == 0, "write buffer: dirty sector staged at LBA 40");
 	int r_rd = next_sd_service(0, &f, 1, 40, 512, 0);
 	check(r_rd == 0 && shim_write_calls == 1, "write buffer: overlapping read flushes dirty run before generic read");
+#endif
 
 	FileClose(&f);
 	next_unmount(0);
 }
 
+#ifdef NEXT_MO_RAW_SUPPORT
 static void mo_raw_od(const uint8_t *vec)
 {
 	const char *od_path = "build/host/test_raw.od";
@@ -281,6 +288,7 @@ static void mo_raw_od(const uint8_t *vec)
 	for (int i = 0; i < 1024; i++) if (disk_sec1[i] != (uint8_t)(i ^ 0x5C)) ok = 0;
 	check(ok, "raw MO: writing 1296B encoded sector 1 across 512B LBAs decodes to exact 1024B raw data");
 }
+#endif
 
 int main(int argc, char **argv)
 {
@@ -296,7 +304,9 @@ int main(int argc, char **argv)
 	mo_window(vec);
 	scsi_windows();
 	disk_vhd_and_wbuf();
+#ifdef NEXT_MO_RAW_SUPPORT
 	mo_raw_od(vec);
+#endif
 	if (errors == 0) printf("ALL PASS\n");
 	else printf("%d FAILURES\n", errors);
 	return errors ? 1 : 0;

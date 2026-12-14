@@ -154,6 +154,8 @@ reg  [7:0] configuration, conf2;
 reg  [7:0] clockconv;
 reg  [7:0] selectbusid, selecttimeout;
 reg  [7:0] dma_control, dma_status;
+// Four rotated byte-lane banks (4x4x8) allow 32-bit RAM reads/writes and
+// single-byte ESP drains at arbitrary byte alignment without a 16x8 crosspoint.
 reg  [7:0] dma_b0 [0:3], dma_b1 [0:3], dma_b2 [0:3], dma_b3 [0:3];
 reg  [4:0] dma_buf_size;        // valid bytes still held by the channel
 reg  [4:0] dma_buf_limit;       // next fill position, including init offset
@@ -391,6 +393,8 @@ localparam [2:0] IRQ_NONE = 3'd0, IRQ_1US = 3'd1, IRQ_20US = 3'd2,
 reg  [2:0] irq_req;
 reg        dma_w1, dma_w4;
 reg  [7:0] dma_wbyte;
+// Single-call-site fire flags: Quartus 17 has Auto Resource Sharing off by
+// default and duplicates inlined task logic if called from multiple FSM arms.
 reg        do_sink_step, do_cdb_step, do_start_cmd;
 reg  [7:0] sink_step_byte, cdb_step_byte, start_cmd_val;
 
@@ -715,6 +719,9 @@ task automatic hard_reset;
 	end
 endtask
 
+// Stream and validate non-sector PHASE_DO payloads: FORMAT UNIT 4-byte defect
+// list headers + variable defect descriptors, disk MODE SELECT (6/10) 512-byte
+// block-length checks, VERIFY (BytChk=1) comparison blocks, and SEND DIAGNOSTIC.
 task automatic sink_consume;
 	input [7:0] v;
 	reg [3:0] hdr_len;
