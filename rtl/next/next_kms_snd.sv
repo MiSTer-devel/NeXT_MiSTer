@@ -119,6 +119,8 @@ reg  [1:0] ctrl_down;           // retain each Control key independently
 reg        caps_down;          // ignore typematic repeats when toggling Caps Lock
 
 assign int_keymouse = st_km[7];  // KBD_INT
+// Command + backquote sets NMI_RECEIVED (st_km[4]) and raises INT_NMI (bit 31,
+// IPL 7) directly for the NeXT ROM monitor without posting a normal KBD_INT.
 assign int_nmi      = st_km[4];  // NMI_RECEIVED
 
 // device enabled when one of the six poll-mask nibbles carries the

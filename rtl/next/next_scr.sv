@@ -325,6 +325,7 @@ always @(posedge clk) begin
 	//------------------------------------------------------------
 	boot_init <= 1'b0;
 	if (boot_init || config_reset) begin
+		// Toggle VERBOSE_POT (bit 3 = 0x08) on top of the ROM's quiet POST default (0x11).
 		if (!force_4b) nvram[14] <= verbose_boot ? 8'h19 : 8'h11;
 		for (i = 18; i < 30; i = i + 1)
 			nvram[i] <= boot_byte(i[4:0], bootdev, cd_unit);
