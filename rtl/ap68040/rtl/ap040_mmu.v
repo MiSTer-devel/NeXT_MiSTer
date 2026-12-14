@@ -227,7 +227,7 @@ always @(posedge clk) begin
 	if (!nreset || fill_we || sweep_on || pf_req || (tc != u_tc)) begin
 		for (ui = 0; ui < 2; ui = ui + 1) u_valid[ui] <= 0;
 	end
-	else if (pipe_hit) begin
+	else if (pipe_hit && pipe_ent[45]) begin
 		u_valid[l_row[4]] <= 1;
 		u_row[l_row[4]]   <= l_row;
 		u_tag[l_row[4]]   <= l_tag;
@@ -851,9 +851,9 @@ wire [31:0]   hn_pa   = hn_ttr ? c_hint_addr :
                                                  : {uh_pa, c_hint_addr[11:0]})
                         : c_hint_addr;
 wire          mmu_quiet = (wst == W_IDLE) && !w_active && !pf_req && !pt_req &&
-                          !sweep_on && !fill_we;
-wire          hn_ok    = (hn_ttr || !tc_e || uh_hit || hn_pipe) && mmu_quiet &&
-                         !hn_ci && !hn_sprot;
+                          !sweep_on && !fill_we && !c_flt;
+wire          hn_ok    = (hn_ttr || !tc_e || ((uh_hit || hn_pipe) && uh_ent[45])) &&
+                         mmu_quiet && !hn_ci && !hn_sprot;
 // The hint's write side, registered with the rest: the page carries no
 // accumulated write protection (entry bit 0, or the TTR's W bit for a
 // transparent hint) and its modified bit is already set (entry bit 1: the
