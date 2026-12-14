@@ -855,6 +855,8 @@ reg        m16_rd_done;
 reg  [7:0] rst_cnt;
 reg        fault_r;
 reg  [2:0] fc_r;
+reg        mwr_fl_pend;
+reg  [4:0] mwr_fl;
 
 // Trace bits sampled when the instruction starts.  T0 includes actual
 // control-flow changes plus the 68040's pipeline-synchronizing instruction
@@ -2016,6 +2018,7 @@ task exc_now;
 		// on the fault, and a stale lk_cyc would throttle the handler's
 		// fetch queue (fetch_next is not on the exception entry path).
 		lk_cyc <= 0;
+		mwr_fl_pend <= 0;
 		// Carry the format in the entry state instead of driving exc_fmt
 		// directly from the full instruction decoder.  The entry state loads
 		// the architectural frame field on the following qualified edge.
@@ -2093,6 +2096,7 @@ task aerr_start;
 		// captures the pre-edge value): the 040 drops LOCK, and a stale
 		// lk_cyc would throttle the handler's fetch queue.
 		lk_cyc   <= 0;
+		mwr_fl_pend <= 0;
 		state    <= S_AERR0;
 	end
 endtask
@@ -2256,8 +2260,9 @@ wire [31:0] go_pc_t_early =
 wire [31:0] dbrf_a_early = go_pc_t_early;
 wire  [4:0] alu_fast_fl;
 wire        alu_fast_ok;
-// the producer's flags from the ALU's fast path (compare class) or sr
-wire  [4:0] rd_bcc_fl = (regs_alu_fire && p_flags) ? alu_fast_fl : sr[4:0];
+// the producer's flags from the ALU's fast path (compare class), pending store flags, or sr
+wire  [4:0] rd_bcc_fl = (regs_alu_fire && p_flags) ? alu_fast_fl :
+                        ((state == S_MWR && mwr_fl_pend) ? mwr_fl : sr[4:0]);
 wire        rd_bcc_fl_ok = !(regs_alu_fire && p_flags) || alu_fast_ok;
 wire        rd_bcc_taken = cond_true_fl(rd_ir[11:8], rd_bcc_fl);
 always @* begin
@@ -2469,7 +2474,7 @@ wire        sys_retire = (state == S_HALT) ||
                           (state == S_POST_EXC_F3) ||
                           (state == S_POST_EXC_F4);
 wire        n_apply_ok = !rd_valid && !n_inplace && (n_next != NX_NONE) && n_words_ok &&
-                        (state != S_DECODE) && !aux_we;
+                        (state != S_DECODE) && !aux_we && !sys_retire;
 // the descriptor classes dispatch at every ordinary retire as well
 // dovi: the descriptor dispatch bounded to the ALU/shift/store producers
 // again (step C); the record handover stays at every retire.
@@ -4547,6 +4552,8 @@ always @(posedge clk) begin
 		// m16buf is filled completely before S_M16_WR can consume it.
 		rst_cnt <= 0;
 		fault_r <= 0;
+		mwr_fl_pend <= 0;
+		mwr_fl <= 0;
 		nmi_ack_t <= 0;
 		irq_ack_t <= 0;
 		bf_off <= 0; bf_w <= 0; bf_addr <= 0; bf_bib <= 0; bf_span <= 0;
@@ -4859,7 +4866,13 @@ always @(posedge clk) begin
 				end
 				else if (d_ack) begin
 					m_issued <= 0;
-					if (m_bidx + 3'd1 == m_nbytes) state <= r_m_ret;
+					if (m_bidx + 3'd1 == m_nbytes) begin
+						if (mwr_fl_pend) begin
+							sr[4:0] <= mwr_fl;
+							mwr_fl_pend <= 0;
+						end
+						state <= r_m_ret;
+					end
 					else m_bidx <= m_bidx + 3'd1;
 				end
 			end
@@ -5015,6 +5028,10 @@ always @(posedge clk) begin
 					else aerr_start;
 				end
 				else if (d_ack) begin
+					if (mwr_fl_pend) begin
+						sr[4:0] <= mwr_fl;
+						mwr_fl_pend <= 0;
+					end
 					// A completed store with nothing left to do retires
 					// straight into the next opcode, as a completed operand
 					// read does through retire_operand_alu.
@@ -5405,11 +5422,18 @@ always @(posedge clk) begin
 					end
 
 					default: begin // EK_ALU
-						if (p_flags) sr[4:0] <= alu_fl;
-						if (p_wbsup) fetch_next;
+						if (p_wbsup) begin
+							if (p_flags) sr[4:0] <= alu_fl;
+							fetch_next;
+						end
 						else case (p_dst)
-							DK_MEM: mwr(dst_addr, p_dsize, alu_res, S_NEXT);
+							DK_MEM: begin
+								mwr_fl_pend <= p_flags;
+								mwr_fl <= alu_fl;
+								mwr(dst_addr, p_dsize, alu_res, S_NEXT);
+							end
 							DK_REG: begin
+								if (p_flags) sr[4:0] <= alu_fl;
 								if (p_dreg[3])
 									rfw(p_dreg, alu_res);
 								else
@@ -5420,36 +5444,36 @@ always @(posedge clk) begin
 						// S bit's FC (and trace enables)
 						DK_SR:  begin sr <= alu_res[15:0] & `AP040_SR_MASK; state <= S_NEXT; end
 							DK_CCR: begin sr[4:0] <= alu_res[4:0]; fetch_next; end
-							default: fetch_next;
+							default: begin
+								if (p_flags) sr[4:0] <= alu_fl;
+								fetch_next;
+							end
 						endcase
 					end
 				endcase
 			end
 
 			//--------------------------------------------------------- shifts
-			S_SHIFT: begin
+			S_SHIFT: begin : s_shift_blk
+				reg [4:0] sfl;
 				if (sh_cnt == 6'd0) begin
-					sr[4] <= sh_fl[4];
-					sr[3] <= (op_size == `AP040_SZ_B) ? sh_val[7] :
+					sfl[4] = sh_fl[4];
+					sfl[3] = (op_size == `AP040_SZ_B) ? sh_val[7] :
 					         (op_size == `AP040_SZ_W) ? sh_val[15] : sh_val[31];
-					sr[2] <= ((sh_val & ((op_size == `AP040_SZ_B) ? 32'hFF :
+					sfl[2] = ((sh_val & ((op_size == `AP040_SZ_B) ? 32'hFF :
 					          (op_size == `AP040_SZ_W) ? 32'hFFFF : 32'hFFFFFFFF)) == 0);
-					sr[1] <= sh_vacc;
+					sfl[1] = sh_vacc;
 					// zero count: C=0 for shifts/rotates, C=X for ROXx
-					sr[0] <= sh_any ? sh_fl[0] : (sh_rox ? sh_fl[4] : 1'b0);
-					state <= S_SHIFT_WB;
+					sfl[0] = sh_any ? sh_fl[0] : (sh_rox ? sh_fl[4] : 1'b0);
 				end
 				else begin
-					// single-cycle barrel: the ALU composed the whole count,
-					// commit value and flags directly
+					// single-cycle barrel: the ALU composed the whole count
 					sh_val <= alu_res;
-					sr[4] <= alu_fl[4];
-					sr[3] <= alu_fl[3];
-					sr[2] <= alu_fl[2];
-					sr[1] <= alu_fl[1];
-					sr[0] <= alu_fl[0];
-					state <= S_SHIFT_WB;
+					sfl = alu_fl;
 				end
+				if (p_dst == DK_MEM) sh_fl <= sfl;
+				else sr[4:0] <= sfl;
+				state <= S_SHIFT_WB;
 			end
 
 			S_SHIFT_WB: begin
@@ -5457,7 +5481,11 @@ always @(posedge clk) begin
 					rfw(p_dreg, merge_sz(dst_val, sh_val, op_size));
 					fetch_next;
 				end
-				else mwr(dst_addr, p_dsize, sh_val, S_NEXT);
+				else begin
+					mwr_fl_pend <= 1'b1;
+					mwr_fl <= sh_fl;
+					mwr(dst_addr, p_dsize, sh_val, S_NEXT);
+				end
 			end
 
 			//------------------------------------------------ multiply/divide
