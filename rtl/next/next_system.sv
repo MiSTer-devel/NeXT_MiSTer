@@ -455,6 +455,12 @@ wire d_vram_mwf = (cpu_addr[31:26] == 6'b000011);     // 0x0C-0x0F MWF mirrors
 wire d_vram     = (cpu_addr[31:24] == 8'h0B) ||
                   d_vram_mwf;
 
+// NeXT monochrome 2-bit Porter-Duff Memory Write Functions (2bpp gray values
+// {0, 1, 2, 3} represent normalized coverage {0, 1/3, 2/3, 1}):
+//   MWF0 = round(A * B)          (multiply / mask; reads back 0xFFFFFFFF)
+//   MWF1 = min(1, A + B)         (saturating add / ceiling; reads back 0)
+//   MWF2 = round((1 - A) * B)    (erase / punch-out; reads back 0)
+//   MWF3 = round(A + B - A * B)  (Porter-Duff source-over; reads back 0)
 function automatic [1:0] mwf_ab;
 	input [1:0] a, b;
 	begin
@@ -773,6 +779,9 @@ always @(posedge clk) begin
 			end
 		end
 
+		// Write composited 32-bit word back to main RAM and broadcast a D-cache
+		// snoop invalidation on the canonical 0x04..0x07 physical alias so cached
+		// backing-store reads observe the raster-op update immediately.
 		S_RAM_MWF_W: begin
 			ram_req        <= 1;
 			ram_we         <= 1;
