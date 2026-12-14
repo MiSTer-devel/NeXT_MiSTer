@@ -79,9 +79,11 @@ module next_system #(
 	input         clk,            // system clock: CPU, devices, RAM
 	input  [10:0] ps2_key,       // MiSTer keyboard events (to the KMS)
 	input  [24:0] ps2_mouse,     // MiSTer mouse packet (to the KMS)
+	input         swap_cmd_alt,  // 1 = Alt is NeXT Command, Win is NeXT Alt
 
 	// boot device menu (to the NVRAM boot command, see next_scr)
 	input   [2:0] boot_sel,
+	input         verbose_boot,
 	input  [32:0] ts_host,       // host clock from hps_io TIMESTAMP (see next_scr)
 
 	// external ethernet cable/backend state.  Internal loopback remains
@@ -245,7 +247,7 @@ wire [29:0] sn_m_addr;
 wire  [3:0] sn_m_be;
 wire [31:0] sn_m_din;
 wire        sn_m_ack, sn_m_err;
-wire        int_snd_ovrun, int_snd_out_dma, int_keymouse, int_power;
+wire        int_snd_ovrun, int_snd_out_dma, int_keymouse, int_nmi, int_power;
 
 // Codec input DMA uses the same RAM arbiter and CPU cache snoop path.
 wire        si_m_req, si_m_we, si_m_ack, si_m_err;
@@ -910,6 +912,7 @@ next_scr #(.CLK_HZ(CLK_HZ), .CLK_REAL_HZ(CLK_REAL_HZ)) scr
 	.rdata(scr_rdata),
 	.scr1(32'h00012052),         // 25MHz NeXTcube 68040, 100ns memory
 	.boot_sel(boot_sel),
+	.verbose_boot(verbose_boot),
 	.ts_host(ts_host),
 	.floppy_mounted(floppy_mounted),
 	.sd_lower_mounted(sd_lower_mounted),
@@ -1042,6 +1045,7 @@ next_kms_snd #(.CLK_HZ(CLK_HZ), .CLK_REAL_HZ(CLK_REAL_HZ)) kms_snd
 	.reset(dev_reset),
 	.ps2_key(ps2_key),
 	.ps2_mouse(ps2_mouse),
+	.swap_cmd_alt(swap_cmd_alt),
 	.sel_kms(io_kms),
 	.sel_csr(io_sn_csr),
 	.sel_sptr(io_sn_sptr),
@@ -1065,6 +1069,7 @@ next_kms_snd #(.CLK_HZ(CLK_HZ), .CLK_REAL_HZ(CLK_REAL_HZ)) kms_snd
 	.sndin_active(sndin_active), .sndin_clear(sndin_clear),
 	.sndin_request(sndin_request), .sndin_overrun(sndin_overrun),
 	.int_keymouse(int_keymouse),
+	.int_nmi(int_nmi),
 	.int_power(int_power),
 	.audio_l(kms_l),
 	.audio_r(kms_r)
@@ -1295,7 +1300,7 @@ next_bmap bmap
 
 // interrupt controller
 reg soft1_d, soft2_d, scsi_d, flp_d, power_d;
-reg entx_d, enrx_d, entxd_d, enrxd_d, disk_d, diskd_d, sndo_d, sndd_d, km_d;
+reg entx_d, enrx_d, entxd_d, enrxd_d, disk_d, diskd_d, sndo_d, sndd_d, km_d, nmi_d;
 reg scsid_d;
 reg pr_d, prd_d, sndi_d;
 always @(posedge clk) begin
@@ -1315,6 +1320,7 @@ always @(posedge clk) begin
 	sndd_d  <= int_snd_out_dma;
 	sndi_d  <= int_snd_in_dma;
 	km_d    <= int_keymouse;
+	nmi_d   <= dev_reset ? 1'b0 : int_nmi;
 	pr_d    <= int_printer;
 	prd_d   <= int_printer_dma;
 end
@@ -1339,7 +1345,8 @@ wire [31:0] int_set =
 	({31'd0, int_scsi_dma & ~scsid_d} << 26) |
 	({31'd0, int_en_rx_dma & ~enrxd_d} << 27) |
 	({31'd0, int_en_tx_dma & ~entxd_d} << 28) |
-	({31'd0, timer_set} << 29);
+	({31'd0, timer_set} << 29) |
+	({31'd0, int_nmi & ~nmi_d} << 31);
 
 wire [31:0] int_clr =
 	({31'd0, ~softint1 & soft1_d}) |
@@ -1361,7 +1368,8 @@ wire [31:0] int_clr =
 	({31'd0, ~int_scsi_dma & scsid_d} << 26) |
 	({31'd0, ~int_en_rx_dma & enrxd_d} << 27) |
 	({31'd0, ~int_en_tx_dma & entxd_d} << 28) |
-	({31'd0, timer_clr} << 29);
+	({31'd0, timer_clr} << 29) |
+	({31'd0, ~int_nmi & nmi_d} << 31);
 
 next_intc intc
 (
