@@ -210,7 +210,9 @@ reg [31:0] img_blocks_v [0:N_UNITS-1];      // disk size in 512 byte blocks
 reg  [2:0] t_unit = 0;           // target the connected command addresses
 wire [1:0] t_uidx = uidx(t_unit);
 reg        win_act;              // a window transfer owns the CD-ROM slot
-reg        sd_abort_wait;        // wait for a still-asserted ack after reset/select
+// If a bus reset or SELECT aborts an in-flight SD sector while hps_io still
+// holds sd_ack high, wait for sd_ack to drop before issuing the next request.
+reg        sd_abort_wait;
 assign sd_unit = win_act ? 3'd3 : t_unit;   // windows live on the CD-ROM slot
 
 // The engine was written for one disk; keeping these names as views of
@@ -1201,7 +1203,8 @@ always @(posedge clk) begin
 		end
 
 		//------------------------------------------------------------
-		// execution engine
+		// execution engine (else-gated so an in-flight X_DI_*/X_DO_*
+		// transition cannot overwrite xst <= X_IDLE on flp_active abort)
 		//------------------------------------------------------------
 		else case (xst)
 		X_IDLE: ;
@@ -1608,6 +1611,9 @@ always @(posedge clk) begin
 		X_RD_SECT: begin
 			if (blockcounter == 0) begin
 				phase <= PHASE_ST;
+				// Mach's S5CSTATE_PADDING clears ESPCTRL_MODE_DMA (dma_control[4])
+				// before issuing multi-sector TRANSFER PAD (0x98); keep pad_mode
+				// on X_DI_CHK/X_DO_CHK rather than the FIFO-only FDI/FDO path.
 				xst <= (rd_ret == 2'd1 || rd_ret == 2'd3) ?
 				       ((dma_control[4] || pad_mode) ? X_DI_CHK : X_FDI_CHK) :
 				       (rd_ret == 2'd2) ? X_PIO_RD :
