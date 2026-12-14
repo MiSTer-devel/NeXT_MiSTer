@@ -40,7 +40,18 @@ void FileClose(fileTYPE *f)
 	f->size = 0;
 }
 
-char is_next() { return 1; }
+sd_service_t sd_service = nullptr;
+void (*core_poll)() = nullptr;
+
+char *user_io_get_core_name(int)
+{
+	static char name[] = "NeXT";
+	return name;
+}
+
+void next_enet_start() {}
+void next_enet_stop() {}
+void next_enet_poll() {}
 int  user_io_get_width() { return 0; }
 
 void     EnableIO() {}

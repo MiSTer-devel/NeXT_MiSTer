@@ -28,7 +28,7 @@ ROM=../reference/previous/src/Rev_2.5_v66.BIN
 WORK=build
 mkdir -p "$WORK"
 
-VFLAGS="--binary --timing -j 4 -O3 -Wno-fatal"
+VFLAGS="--binary --timing -j 4 -O3 -Wno-fatal -Wno-USEBEFOREDECL"
 DIAG_FLAGS=""
 if [ "${EXCEPTION_DIAG:-0}" = 1 ]; then
 	DIAG_FLAGS="-DNEXT_EXCEPTION_DIAG=1"
@@ -117,7 +117,8 @@ if ! grep -q "\.sd_buff_addr(sd_buff_addr\[12:0\])" ../NeXT.sv; then
 	fail=1
 fi
 fail=0
-verilator --lint-only -Wno-fatal $DIAG_FLAGS \
+[ -f ../build_id.v ] || printf '`define BUILD_DATE "261213"\n' > ../build_id.v
+verilator --lint-only -Wno-fatal -Wno-USEBEFOREDECL $DIAG_FLAGS \
 	-I.. -I../sys --top-module emu ../NeXT.sv $NEXTSRC \
 	> "$WORK/vl_emu_lint.log" 2>&1 || true
 if grep -E "^%Error" "$WORK/vl_emu_lint.log" \
