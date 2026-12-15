@@ -544,6 +544,7 @@ reg  walker_busy;
 // internal read data mux (valid in cycle S_INT)
 wire [15:0] rom_q, vram_q, io_rdata, bmap_rdata;
 wire        bmap_tpe_select;
+// NeXT MWF mirror reads return hardware constants (MWF0 = all-ones, MWF1..3 = 0).
 wire [15:0] vram_rdata = d_vram_mwf ? ((cpu_addr[25:24] == 2'd0) ? 16'hFFFF : 16'h0000) : vram_q;
 wire [15:0] int_rdata = sel_rom  ? rom_q :
                         sel_vram ? vram_rdata :
@@ -771,6 +772,8 @@ always @(posedge clk) begin
 			end
 		end
 
+		// Two-beat main-RAM MWF write: read full 32-bit word, apply 2bpp Porter-Duff
+		// function across all 16 pixels, then write back under b_be byte enables.
 		S_RAM_MWF_R: begin
 			if (ram_ack) begin
 				ram_req <= 0;
@@ -834,6 +837,8 @@ next_vram vram
 	.clk_a(clk),
 	.a_addr(cpu_addr[17:1]),
 	.a_we({2{sel_vram & is_write}} & lanes),
+	// cpu_addr is set up on Port A during S_IDLE/S_GAP, so synchronous BRAM output
+	// vram_q already holds the old 16-bit word in S_INT for zero-wait RMW writes.
 	.a_din(d_vram_mwf ? mwf16(vram_q, cpu_dout, cpu_addr[25:24]) : cpu_dout),
 	.a_q(vram_q),
 	.clk_b(clk_vid),
