@@ -1320,6 +1320,7 @@ always @(posedge clk) begin
 	sndd_d  <= int_snd_out_dma;
 	sndi_d  <= int_snd_in_dma;
 	km_d    <= int_keymouse;
+	// KMS NMI_RECEIVED drives intc bit 31 (INT_NMI, IPL 7) until cleared at KMS_Ctrl_KM.
 	nmi_d   <= dev_reset ? 1'b0 : int_nmi;
 	pr_d    <= int_printer;
 	prd_d   <= int_printer_dma;
