@@ -14,6 +14,9 @@ mkdir -p "$DEST/support/next" "$DEST/support/chd"
 for f in next_scsi next_cdrom next_cdrom_resp next_cdrom_play next_mo next_rs; do
 	cp "$MAIN/support/next/$f.h" "$MAIN/support/next/$f.cpp" "$DEST/support/next/"
 done
+if [ -f "$MAIN/support/next/next_disk.h" ]; then
+	cp "$MAIN/support/next/next_disk.h" "$MAIN/support/next/next_disk.cpp" "$DEST/support/next/"
+fi
 printf '#ifndef NEXT_ENET_H\n#define NEXT_ENET_H\nvoid next_enet_start(void);\nvoid next_enet_stop(void);\nvoid next_enet_poll(void);\n#endif\n' > "$DEST/support/next/next_enet.h"
 cp host/shim/file_io.h host/shim/user_io.h host/shim/spi.h host/shim/hardware.h host/shim/cd.h "$DEST/"
 cp host/shim/support/chd/mister_chd.h "$DEST/support/chd/"
