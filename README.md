@@ -36,18 +36,17 @@ intentional exception: **Delete is not a power button**.
 | F10 | Power request (press/release on the separate `INT_POWER` interrupt) |
 | Delete | Unassigned |
 | Backspace | Delete |
-| Windows / GUI | Command (left/right; swappable with Alt in OSD) |
-| Alt | Alt (left/right; swappable with Command in OSD) |
-| Command + `` ` `` | ROM monitor NMI (`INT_NMI`, via KMS `NMI_RECEIVED`) |
+| Windows / GUI | Command (left/right) |
+| Alt | Alt (left/right) |
+| Command + `` ` `` | ROM monitor NMI |
 | Caps Lock | Shift lock |
 | F1 / Page Down, F2 / Page Up | Brightness down, up |
 | F5 / End, F6 / Home | Volume down, up |
 | ISO extra backslash | Backslash |
 | Keypad = | Keypad equals |
 
-Set **Command key → Alt (NeXT)** in the OSD to place Command adjacent to the
-spacebar on PC keyboards (swapping Alt and Windows/GUI). Both Control keys
-share the NeXT Control modifier; releasing one does not
+**Command key** in the OSD swaps Windows/GUI and Alt. Both Control keys share
+the NeXT Control modifier; releasing one does not
 clear it while the other remains held. Caps Lock immediately updates the
 guest modifier state. F10 requests guest shutdown, not physical MiSTer
 power-off. The core recognizes keypad `=` at PS/2 set-2 `0x0F`, but
@@ -68,9 +67,8 @@ The v66 ROM does not complete a direct boot from CD-ROM. To install from CD,
 select Floppy and boot the installer floppy; the CD is then used as the root
 media. CD-ROM probe only makes the ROM probe the selected CD target. A guest
 CPU `RESET` instruction resets devices but preserves the NVRAM boot command;
-use a user reset to apply a changed OSD selection. **Boot display** selects
-between the ROM's quiet graphical boot (`Graphical`, NVRAM byte 14 `0x11`) and
-the NeXTSTEP text console panel (`Verbose`, `0x19`) on a user reset.
+use a user reset to apply a changed OSD selection (including **Boot display**
+for Graphical vs. Verbose boot).
 
 ## Network
 
