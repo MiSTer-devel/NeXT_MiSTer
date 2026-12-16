@@ -112,6 +112,8 @@ next_system #(
 	.boot_sel(bootfd ? 3'd2 : bootcd ? 3'd6 : bootsd ? 3'd1 : 3'd0),
 	.verbose_boot(1'b0),
 	.ts_host(ts_host),
+	.nv_active(1'b0), .nv_addr(5'd0), .nv_wdata(8'd0), .nv_we(1'b0),
+	.nv_rdata(), .nv_loaded(1'b0), .nv_dirty(),
 	.enet_connected(net_enable),
 	.fimg_mounted(fimg_mounted), .fsd_unit(), .fimg_readonly(1'b0),
 	.fimg_size(fimg_bytes),
@@ -162,6 +164,7 @@ next_system #(
 	.btx_q(btx_q), .btx_ack(btx_ack), .btx_done(btx_done),
 	.brx_start(brx_start), .brx_len(brx_len), .brx_valid(brx_valid),
 	.brx_data(brx_data), .brx_ready(brx_ready), .enet_mac(enet_mac),
+	.scc_txd_a(), .scc_rxd_a(1'b1), .scc_txd_b(), .scc_rxd_b(1'b1),
 
 	.dbg_pc(dbg_pc),
 	.dbg_halted(dbg_halted),

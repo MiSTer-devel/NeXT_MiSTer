@@ -30,7 +30,7 @@ module emu
 ///////// Default values for ports not used in this core /////////
 
 assign USER_OUT = '1;
-assign {UART_RTS, UART_TXD, UART_DTR} = 0;
+assign {UART_RTS, UART_DTR} = 0;
 assign {SD_SCK, SD_MOSI, SD_CS} = 'Z;
 assign {SDRAM_DQ, SDRAM_A, SDRAM_BA, SDRAM_CLK, SDRAM_CKE, SDRAM_DQML, SDRAM_DQMH, SDRAM_nWE, SDRAM_nCAS, SDRAM_nRAS, SDRAM_nCS} = 'Z;
 
@@ -63,7 +63,7 @@ assign VIDEO_ARY = (!ar) ? 12'd26 : 12'd0;
 
 `include "build_id.v"
 localparam CONF_STR = {
-	"NeXT;;",
+	"NeXT;UART9600:19200:38400:57600,MIDI;",
 	// SC slots: main remembers the mounted image in config/NeXT.s<n> and
 	// re-mounts it at core start, so the ROM auto-boots from the disk.
 	// The removable media (CD-ROM, floppy, MO) stay plain S slots.
@@ -73,15 +73,18 @@ localparam CONF_STR = {
 	"S3,ISOCUEBINCHD,CD-ROM;",
 	"S4,IMGIMAFLPVFDFD ,Floppy;",
 	"S5,IMGMO OD ,Magneto-optical;",
+	"SC6,NVRBINRAM,NVRAM;",
 	"-;",
 	"O[122:121],Aspect ratio,Original,Full Screen,[ARC1],[ARC2];",
 	"O[54:52],Network,Off,eth0,eth1,macvlan,tap0;",
 	"O[58],Ethernet cable,Connected,Disconnected;",
 	"O[59],Audio input,Silence,ADC;",
+	"O[62],Serial UART,Port A,Port B;",
 	"O[57:55],Boot device,Auto,Disk,Floppy,Network,ROM Default,Optical,CD-ROM probe;",
 	"O[60],Boot display,Graphical,Verbose;",
 	"O[61],Command key,Win (PC),Alt (NeXT);",
 	"-;",
+	"R[63],Save NVRAM;",
 	"T[0],Reset;",
 	"R[0],Reset and close OSD;",
 	"v,0;",
@@ -109,14 +112,16 @@ wire  [7:0] ioctl_dout;
 // and 9 shift clean out of the byte - leaving a mask of zero, which
 // hps_io treats as "no slot given" and turns into slot 0.  An optical
 // image mounted at S8 therefore arrived as a mount of SCSI target 0,
-// carrying the wrong size.  This build stays below that ceiling with
-// VDNUM 6, so bits 0..5 are slots and bit 7 remains only the flag.
+// carrying the wrong size.  VDNUM 7 uses slots 0..6 (0..3 SCSI/CD-ROM,
+// 4 Floppy, 5 Magneto-optical, 6 persistent 32-byte NVRAM), keeping bit 7
+// strictly as the host read-only flag.
 //
-// Four SCSI targets, one floppy and one magneto-optical drive.  ISO is
-// deliberately not accepted by the MO slot: this controller consumes
+// Four SCSI targets, one floppy, one magneto-optical drive, and NVRAM.  ISO
+// is deliberately not accepted by the MO slot: this controller consumes
 // NeXT's 1296-byte encoded MO sectors, while a CD-ROM is a 2048-byte SCSI
 // target and needs a different target implementation.
-wire  [5:0] img_mounted_v, sd_ack_v;
+wire  [6:0] img_mounted_v, sd_ack_v;
+wire  [0:0] nvimg_mounted = img_mounted_v[6:6];
 wire  [1:0] oimg_mounted  = {1'b0, img_mounted_v[5]};
 wire        osd_unit;
 wire [31:0] osd_lba;
@@ -146,7 +151,11 @@ wire  [5:0] sd_blk_cnt, osd_blk_cnt;
 wire  [7:0] sd_buff_dout, sd_buff_din;
 wire        sd_buff_wr;
 
-hps_io #(.CONF_STR(CONF_STR), .VDNUM(6)) hps_io
+reg         nv_sd_rd = 0, nv_sd_wr = 0;
+wire  [7:0] nv_rdata;
+wire  [7:0] nv_sd_din = (sd_buff_addr[13:5] == 9'd0) ? nv_rdata : 8'h00;
+
+hps_io #(.CONF_STR(CONF_STR), .VDNUM(7)) hps_io
 (
 	.clk_sys(clk_sys),
 	.HPS_BUS(HPS_BUS),
@@ -169,15 +178,15 @@ hps_io #(.CONF_STR(CONF_STR), .VDNUM(6)) hps_io
 	.img_mounted(img_mounted_v),
 	.img_readonly(img_readonly),
 	.img_size(img_size),
-	.sd_lba('{sd_lba, sd_lba, sd_lba, sd_lba, fsd_lba, osd_lba}),
-	.sd_rd({osd_rd, fsd_rd, {4{sd_rd}} & scsi_onehot[3:0]}),
-	.sd_wr({osd_wr, fsd_wr, {4{sd_wr}} & scsi_onehot[3:0]}),
+	.sd_lba('{sd_lba, sd_lba, sd_lba, sd_lba, fsd_lba, osd_lba, 32'd0}),
+	.sd_rd({nv_sd_rd, osd_rd, fsd_rd, {4{sd_rd}} & scsi_onehot[3:0]}),
+	.sd_wr({nv_sd_wr, osd_wr, fsd_wr, {4{sd_wr}} & scsi_onehot[3:0]}),
 	.sd_ack(sd_ack_v),
-	.sd_blk_cnt('{6'd0, 6'd0, 6'd0, sd_blk_cnt, 6'd0, osd_blk_cnt}),
+	.sd_blk_cnt('{6'd0, 6'd0, 6'd0, sd_blk_cnt, 6'd0, osd_blk_cnt, 6'd0}),
 	.sd_buff_addr(sd_buff_addr),
 	.sd_buff_dout(sd_buff_dout),
 	.sd_buff_din('{sd_buff_din, sd_buff_din, sd_buff_din, sd_buff_din,
-	               fsd_buff_din, osd_buff_din}),
+	               fsd_buff_din, osd_buff_din, nv_sd_din}),
 	.sd_buff_wr(sd_buff_wr),
 
 	.ps2_key(ps2_key),
@@ -204,26 +213,94 @@ wire rom_download = ioctl_download && (ioctl_index[5:0] <= 6'd1);
 reg  rom_loaded = 0;
 always @(posedge clk_sys) if (rom_download) rom_loaded <= 1;
 
+// Persistent 32-byte NVRAM controller (SD slot 6): auto-loads block 0 on
+// mount, preserves persisted NVRAM across resets when non-empty (or auto-
+// initializes and saves a blank mounted .nvr file), auto-saves ~1 s after
+// guest NVRAM writes, and supports manual OSD Save NVRAM (status[63]).
+wire       nv_dirty;
+reg        nv_mounted = 0, nv_ro = 0, nv_loaded = 0, nv_seen_nz = 0;
+reg        nv_busy = 0, nv_loading = 0;
+reg        nv_old_ack = 0, nv_old_save = 0, nv_old_mnt = 0;
+reg        nv_save_pend = 0;
+reg [24:0] nv_save_tmr = 0;
+reg  [4:0] nv_rst_cnt = 0;
+wire       nv_we = nv_busy && nv_loading && sd_ack_v[6] && sd_buff_wr &&
+                   (sd_buff_addr[13:5] == 9'd0);
+
+always @(posedge clk_sys) begin
+	nv_old_ack  <= sd_ack_v[6];
+	nv_old_save <= status[63];
+	nv_old_mnt  <= nvimg_mounted[0];
+	if (nv_rst_cnt != 5'd0) nv_rst_cnt <= nv_rst_cnt - 5'd1;
+
+	if (nvimg_mounted[0] && !nv_old_mnt) begin
+		nv_mounted   <= (img_size >= 64'd32);
+		nv_ro        <= img_readonly;
+		nv_loaded    <= 1'b0;
+		nv_save_pend <= 1'b0;
+		nv_save_tmr  <= 25'd0;
+	end
+
+	if (nv_we && (sd_buff_dout != 8'h00)) nv_seen_nz <= 1'b1;
+
+	if (nv_dirty && nv_mounted && !nv_ro) begin
+		nv_save_pend <= 1'b1;
+		nv_save_tmr  <= 25'd28000000;
+	end else if (nv_save_pend && (nv_save_tmr != 25'd0)) begin
+		nv_save_tmr  <= nv_save_tmr - 25'd1;
+	end
+
+	if (sd_ack_v[6] && !nv_old_ack) begin
+		nv_sd_rd <= 1'b0;
+		nv_sd_wr <= 1'b0;
+	end
+
+	if (!nv_busy) begin
+		if (nvimg_mounted[0] && !nv_old_mnt && (img_size >= 64'd32)) begin
+			nv_busy    <= 1'b1;
+			nv_loading <= 1'b1;
+			nv_sd_rd   <= 1'b1;
+			nv_seen_nz <= 1'b0;
+		end else if (((status[63] && !nv_old_save) ||
+		              (nv_save_pend && (nv_save_tmr == 25'd0))) &&
+		             nv_mounted && !nv_ro) begin
+			nv_busy      <= 1'b1;
+			nv_loading   <= 1'b0;
+			nv_sd_wr     <= 1'b1;
+			nv_save_pend <= 1'b0;
+		end
+	end else if (nv_old_ack && !sd_ack_v[6]) begin
+		nv_busy <= 1'b0;
+		if (nv_loading) begin
+			nv_loading <= 1'b0;
+			nv_loaded  <= nv_seen_nz;
+			nv_rst_cnt <= 5'h1F;
+			if (!nv_seen_nz && nv_mounted && !nv_ro) begin
+				nv_save_pend <= 1'b1;
+				nv_save_tmr  <= 25'd28000000;
+			end
+		end
+	end
+end
+
 // Registered so the net can ride a global network (NeXT.qsf GLOBAL_SIGNAL):
 // it fans out to some 5,500 registers and was the largest net on ordinary
 // routing in a design whose peak interconnect usage sits at 95%.
 reg  reset = 1;
-always @(posedge clk_sys) reset <= RESET | status[0] | buttons[1] | rom_download | ~rom_loaded;
+always @(posedge clk_sys) reset <= RESET | status[0] | buttons[1] | rom_download | ~rom_loaded | (nv_rst_cnt != 5'd0);
 
-// The sound input (codec input DMA channel and the board's ADC) is a
-// build option: NEXT_SND_IN=1 in the qsf's VERILOG_MACRO list puts it in
-// (~620 ALMs); the default build leaves it out for the fitter's sake at
-// 92% ALMs.  The "Audio input" OSD option is then without effect.
+// Codec sound input (CHANNEL_SOUNDIN 0x80 + LTC2308 ADC 321-tap M10K FIR) is
+// enabled by default; define NEXT_NO_SND_IN=1 only for stripped area builds.
 wire signed [15:0] adc_audio_in;
-`ifdef NEXT_SND_IN
+`ifdef NEXT_NO_SND_IN
+localparam SND_IN_EN = 0;
+assign adc_audio_in = 16'sd0;
+`else
 localparam SND_IN_EN = 1;
 next_audio_adc #(.CLK_REAL_HZ(28000000)) adc_input
 (
 	.clk(clk_sys), .reset(reset), .ADC_BUS(ADC_BUS), .audio_in(adc_audio_in)
 );
-`else
-localparam SND_IN_EN = 0;
-assign adc_audio_in = 16'sd0;
 `endif
 
 ///////////////////////   SYSTEM    //////////////////////////////
@@ -256,6 +333,14 @@ localparam DEBUG_EXCEPTIONS = 0;
 wire dbg_exception_valid;
 wire [511:0] dbg_exception;
 
+// Route MiSTer UART (Console / PPP / midilink MIDI) to Z8530 Port A (ttya /
+// MIDI unit 0) or Port B (ttyb / MIDI unit 1).  Idle serial RX line is mark.
+wire scc_txd_a, scc_rxd_a, scc_txd_b, scc_rxd_b;
+wire uart_on_b  = status[62];
+assign UART_TXD  = uart_on_b ? scc_txd_b : scc_txd_a;
+assign scc_rxd_a = uart_on_b ? 1'b1      : UART_RXD;
+assign scc_rxd_b = uart_on_b ? UART_RXD  : 1'b1;
+
 // CLK_HZ sets the machine's microsecond tick: with the 28 MHz system
 // clock this is a virtual microsecond (the machine runs at 112 percent
 // of real time, uniformly), chosen to satisfy the boot ROM's CPU-speed
@@ -286,6 +371,13 @@ next_system #(
 	.boot_sel(status[57:55]),
 	.verbose_boot(status[60]),
 	.ts_host(TIMESTAMP),
+	.nv_active(nv_busy),
+	.nv_addr(sd_buff_addr[4:0]),
+	.nv_wdata(sd_buff_dout),
+	.nv_we(nv_we),
+	.nv_rdata(nv_rdata),
+	.nv_loaded(nv_loaded),
+	.nv_dirty(nv_dirty),
 	.enet_connected(enet_connected),
 
 	.oimg_mounted(oimg_mounted),
@@ -366,6 +458,11 @@ next_system #(
 	.brx_ready(brx_ready),
 	.enet_mac(enet_mac),
 
+	.scc_txd_a(scc_txd_a),
+	.scc_rxd_a(scc_rxd_a),
+	.scc_txd_b(scc_txd_b),
+	.scc_rxd_b(scc_rxd_b),
+
 	.dbg_pc(),
 	.dbg_halted(),
 	.dbg_ipl(),
@@ -390,7 +487,7 @@ reg [21:0] disk_lamp = 0;
 reg [21:0] flp_lamp  = 0;
 
 always @(posedge clk_sys) begin
-	if (sd_rd | sd_wr | osd_rd | osd_wr) disk_lamp <= LED_HOLD;
+	if (sd_rd | sd_wr | osd_rd | osd_wr | nv_sd_rd | nv_sd_wr) disk_lamp <= LED_HOLD;
 	else if (disk_lamp != 0)             disk_lamp <= disk_lamp - 1'd1;
 
 	if (fsd_rd | fsd_wr)                 flp_lamp <= LED_HOLD;

@@ -140,6 +140,7 @@ endtask
 
 reg [31:0] d;
 reg [7:0] v;
+integer qi;
 
 initial begin
 	repeat (10) @(posedge clk);
@@ -271,14 +272,40 @@ initial begin
 	key(0, 0, 8'h58); rd_km_data(d);
 	check(d == 32'h1000_8080, "Caps Lock release after lock off");
 
-	// overrun: two events without a read
-	key(1, 0, 8'h32);
-	key(0, 0, 8'h32);
+	// 16-entry event queue behind km_data: 17 unread events (1 in km_data +
+	// 16 queued) arrive without overrun and drain in FIFO order; the 18th
+	// unread event raises KBD_OVERRUN, and W1C clears the group + queue.
+	for (qi = 0; qi < 8; qi = qi + 1) begin
+		key(1, 0, 8'h1C); // 'a' down
+		key(0, 0, 8'h1C); // 'a' up
+	end
+	key(1, 0, 8'h32);         // 17th event ('b' down) fills slot 16 of queue
 	kms_rd8(4'h1, v);
-	check(v[5], "KBD_OVERRUN on the second unread event");
-	kms_wr8(4'h1, 8'h20);        // clear the overrun group
+	check(v[7] && v[6] && !v[5], "17 unread events queued without KBD_OVERRUN");
+	for (qi = 0; qi < 8; qi = qi + 1) begin
+		rd_km_data(d);
+		if (d != 32'h1000_8039) errors = errors + 1;
+		@(posedge clk);
+		rd_km_data(d);
+		if (d != 32'h1000_80B9) errors = errors + 1;
+		@(posedge clk);
+	end
+	rd_km_data(d);
+	check(d == 32'h1000_8035 && !int_keymouse,
+	      "all 17 queued key events drained in exact FIFO order");
+	key(0, 0, 8'h32); rd_km_data(d);
+
+	// overrun when km_data + all 16 queue slots are full (18th unread event)
+	for (qi = 0; qi < 9; qi = qi + 1) begin
+		key(1, 0, 8'h32);
+		key(0, 0, 8'h32);
+	end
 	kms_rd8(4'h1, v);
-	check(!v[7] && !v[6] && !v[5], "overrun write clears the group");
+	check(v[5], "KBD_OVERRUN on the 18th unread event (queue full)");
+	kms_wr8(4'h1, 8'h20);        // clear the overrun group & flush queue
+	@(posedge clk);
+	kms_rd8(4'h1, v);
+	check(!v[7] && !v[6] && !v[5], "overrun write clears the group and flushes queue");
 
 	// KMREG set-address answers with the probe response
 	kms_cmd(8'hC5, 32'hEF020000);

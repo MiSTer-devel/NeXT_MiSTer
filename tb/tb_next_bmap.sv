@@ -34,7 +34,9 @@ next_bmap dut
 	.wdata(wdata),
 	.rdata(rdata),
 	.tpe_link(tpe_link),
-	.tpe_select(tpe_select)
+	.tpe_select(tpe_select),
+	.dsp_hreq_en(),
+	.dsp_txdn_en()
 );
 
 integer errors = 0;

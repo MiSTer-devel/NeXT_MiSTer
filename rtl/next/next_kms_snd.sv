@@ -68,10 +68,10 @@ module next_kms_snd #(
 
 	// RAM master port
 	output reg        m_req,
-	output reg        m_we,
-	output reg [29:0] m_addr,
-	output reg  [3:0] m_be,
-	output reg [31:0] m_din,
+	output            m_we,
+	output     [29:0] m_addr,
+	output      [3:0] m_be,
+	output     [31:0] m_din,
 	input      [31:0] m_dout,
 	input             m_ack,
 	input             m_err,
@@ -111,6 +111,21 @@ reg [31:0] kms_data;
 
 // keyboard/mouse side
 reg [31:0] km_data;
+reg        km_reading_lo;        // holds off queue pop until low byte 0xE00B is read
+(* ramstyle = "M10K, no_rw_check" *) reg [20:0] km_q [0:15];
+reg [20:0] kq_head;
+reg        kq_wait;
+reg  [3:0] kq_wr, kq_rd;
+reg  [4:0] kq_cnt;
+wire       kq_empty = (kq_cnt == 5'd0);
+wire       kq_full  = kq_cnt[4];
+reg        kq_push_w, kq_pop_w;
+reg [20:0] kq_din_w;
+wire [3:0] kq_rd_next = reset ? 4'd0 : kq_pop_w ? (kq_rd + 4'd1) : kq_rd;
+always @(posedge clk) begin
+	if (kq_push_w) km_q[kq_wr] <= kq_din_w;
+	kq_head <= km_q[kq_rd_next];
+end
 reg  [3:0] km_address;           // stored pre-masked with 0x0E
 reg [31:0] km_dev_msk;
 reg  [6:0] mods;
@@ -182,19 +197,21 @@ assign int_snd_out_dma = s_csr[3];
 //----------------------------------------------------------------------------
 
 wire [7:0] sound_status = (st_snd & 8'hf9) | {5'd0, sndin_request, sndin_overrun, 1'b0};
-`define KMS_READ(a) ( \
-	((a) == 4'h0) ? sound_status : \
-	((a) == 4'h1) ? st_km : \
-	((a) == 4'h2) ? st_tx : \
-	((a) == 4'h3) ? st_cmd : \
-	((a) == 4'h4) ? kms_data[31:24] : \
-	((a) == 4'h5) ? kms_data[23:16] : \
-	((a) == 4'h6) ? kms_data[15:8] : \
-	((a) == 4'h7) ? kms_data[7:0] : \
-	((a) == 4'h8) ? km_data[31:24] : \
-	((a) == 4'h9) ? km_data[23:16] : \
-	((a) == 4'hA) ? km_data[15:8] : \
-	((a) == 4'hB) ? km_data[7:0] : 8'h00 )
+wire [7:0] kms_rd_even =
+	(addr[3:1] == 3'h0) ? sound_status :
+	(addr[3:1] == 3'h1) ? st_tx :
+	(addr[3:1] == 3'h2) ? kms_data[31:24] :
+	(addr[3:1] == 3'h3) ? kms_data[15:8] :
+	(addr[3:1] == 3'h4) ? km_data[31:24] :
+	(addr[3:1] == 3'h5) ? km_data[15:8] : 8'h00;
+
+wire [7:0] kms_rd_odd =
+	(addr[3:1] == 3'h0) ? st_km :
+	(addr[3:1] == 3'h1) ? st_cmd :
+	(addr[3:1] == 3'h2) ? kms_data[23:16] :
+	(addr[3:1] == 3'h3) ? kms_data[7:0] :
+	(addr[3:1] == 3'h4) ? km_data[23:16] :
+	(addr[3:1] == 3'h5) ? km_data[7:0] : 8'h00;
 
 wire [31:0] sptr_q = (addr[3:2] == 2'd0) ? s_snext :
                      (addr[3:2] == 2'd1) ? s_slimit :
@@ -203,7 +220,7 @@ wire [31:0] ptr_q  = (addr[3:2] == 2'd0) ? s_next :
                      (addr[3:2] == 2'd1) ? s_limit :
                      (addr[3:2] == 2'd2) ? s_start : s_stop;
 
-assign rdata = sel_kms  ? {`KMS_READ({addr[3:1], 1'b0}), `KMS_READ({addr[3:1], 1'b1})} :
+assign rdata = sel_kms  ? {kms_rd_even, kms_rd_odd} :
                sel_csr  ? (addr[1] ? 16'h0000 : {s_csr, 8'h00}) :
                sel_sptr ? (addr[1] ? sptr_q[15:0] : sptr_q[31:16]) :
                sel_ptr  ? (addr[1] ? ptr_q[15:0] : ptr_q[31:16]) :
@@ -219,7 +236,7 @@ wire us_tick = (uspresc == US_DIV-1);
 
 localparam E_IDLE = 3'd0, E_RD = 3'd1, E_ACK = 3'd2;
 reg  [2:0] est;
-reg [15:0] poll;                 // polling interval while idle
+reg  [6:0] poll;                 // polling interval while idle (max 100 us)
 
 // audio sample-rate tick (44.1 kHz) from the real clock, a fractional
 // divider (add SR each clock, tick and subtract when it reaches the clock).
@@ -227,21 +244,6 @@ localparam AUDIO_SR = 44100;
 reg  [31:0] sr_acc;
 wire [32:0] sr_sum = {1'b0, sr_acc} + AUDIO_SR;
 wire        sample_tick = (sr_sum >= CLK_REAL_HZ);
-
-// stereo audio FIFO: the sound-out DMA fills it, the sample tick drains it
-// into audio_l/r. A full FIFO stalls DMA; doubled modes consume one frame
-// per two output ticks.
-localparam AF_DEPTH = 256, AF_AW = 8;
-reg [31:0]      afifo [0:AF_DEPTH-1];   // {L[15:0], R[15:0]} per frame
-reg [AF_AW-1:0] af_wr, af_rd;
-reg [AF_AW:0]   af_cnt;
-wire af_full  = (af_cnt == AF_DEPTH);
-wire af_empty = (af_cnt == 0);
-wire af_push = (est == E_ACK) && m_ack && !m_err && !dma_cancelled && !output_cancel;
-wire af_pop = sample_tick && !af_empty &&
-              (!sndout_mode[0] || !repeat_phase) && !output_flush;
-wire [31:0] output_frame = af_pop ? afifo[af_rd] :
-    (sndout_mode[0] && repeat_phase && !sndout_mode[1]) ? repeat_frame : 32'd0;
 
 wire [7:0] csr_or = (be[1] ? wdata[15:8] : 8'h00) | (be[0] ? wdata[7:0] : 8'h00);
 wire csr_write = sel_csr && we && !addr[1];
@@ -251,6 +253,31 @@ wire dma_reset = csr_write && csr_or[4];
 // station queue; ordinary stop allows the final buffered samples to play.
 wire output_flush = kms_reset_command || (output_command && st_cmd[3] && !sndout_active);
 wire output_cancel = dma_reset || output_flush;
+
+// stereo audio FIFO: single synchronous M10K (no duplicate read port or 98-FF
+// pass-through bypass). af_m10k_q tracks af_rd_next every cycle; a 1-FF hazard
+// flag borrows repeat_frame only when a push lands on af_rd_next on the cycle
+// immediately preceding an unrepeated pop.
+localparam AF_DEPTH = 256, AF_AW = 8;
+(* ramstyle = "M10K, no_rw_check" *) reg [31:0] afifo [0:AF_DEPTH-1];
+reg [31:0]      af_m10k_q;
+reg             af_rw_haz;
+reg [AF_AW-1:0] af_wr, af_rd;
+reg [AF_AW:0]   af_cnt;
+wire af_full  = (af_cnt == AF_DEPTH);
+wire af_empty = (af_cnt == 0);
+wire af_push = (est == E_ACK) && m_ack && !m_err && !dma_cancelled && !output_cancel;
+wire af_pop = sample_tick && !af_empty &&
+              (!sndout_mode[0] || !repeat_phase) && !output_flush;
+wire [AF_AW-1:0] af_rd_next = (reset || output_flush) ? 8'd0 :
+                              af_pop ? (af_rd + 1'd1) : af_rd;
+always @(posedge clk) begin
+	if (af_push) afifo[af_wr] <= m_dout;
+	af_m10k_q <= afifo[af_rd_next];
+end
+wire [31:0] af_head = af_rw_haz ? repeat_frame : af_m10k_q;
+wire [31:0] output_frame = af_pop ? af_head :
+    (sndout_mode[0] && repeat_phase && !sndout_mode[1]) ? repeat_frame : 32'd0;
 
 next_sound_output output_processing (
     .clk(clk), .reset(reset || output_flush),
@@ -376,11 +403,25 @@ function automatic [6:0] next_key;
 	end
 endfunction
 
-reg ps2_toggle_d;
-wire ps2_event = (ps2_key[10] != ps2_toggle_d);
-wire ps2_make = ps2_key[9];
-wire ps2_ext = ps2_key[8];
-wire [7:0] ps2_code = ps2_key[7:0];
+assign m_we   = 1'b0;
+assign m_be   = 4'hF;
+assign m_din  = 32'd0;
+assign m_addr = s_next[31:2];
+
+(* ramstyle = "M10K" *) reg [6:0] keymap_rom [0:511];
+integer kmi;
+initial begin
+	for (kmi = 0; kmi < 512; kmi = kmi + 1)
+		keymap_rom[kmi] = next_key(kmi[8], kmi[7:0]);
+end
+
+reg       ps2_toggle_d;
+wire      ps2_raw_ev = (ps2_key[10] != ps2_toggle_d);
+reg       ps2_event;
+reg       ps2_make, ps2_ext;
+reg [7:0] ps2_code;
+reg [6:0] kc_rom_q;
+always @(posedge clk) kc_rom_q <= keymap_rom[{ps2_key[8], ps2_key[7:0]}];
 
 // mouse: decode the MiSTer PS/2 packet.  dx/dy are 9-bit two's complement
 // (byte plus its sign bit from the status byte).  PS/2 dy is up-positive;
@@ -447,6 +488,7 @@ task automatic kms_response;
 	input [3:0] a;
 	begin
 		km_data <= {4'b0111, a, 24'd0};
+		km_reading_lo <= 1'b1;
 		kms_interrupt;
 	end
 endtask
@@ -522,12 +564,58 @@ task automatic kms_command;
 	end
 endtask
 
+reg [6:0] kb_mb_w, kb_nmods_w, kb_eff_mods_w;
+reg [1:0] kb_nctrl_w;
+reg       kb_caps_ev_w, kb_ncaps_w, kb_is_nmi_w;
+
+always @(*) begin
+	kb_mb_w      = mod_bit(ps2_ext, ps2_code, swap_cmd_alt);
+	kb_nmods_w   = ps2_make ? (mods | kb_mb_w) : (mods & ~kb_mb_w);
+	kb_nctrl_w   = ctrl_down;
+	if (ps2_code == 8'h14) begin
+		kb_nctrl_w[ps2_ext] = ps2_make;
+		kb_nmods_w[0]       = |kb_nctrl_w;
+	end
+	kb_caps_ev_w  = !ps2_ext && (ps2_code == 8'h58);
+	kb_ncaps_w    = (kb_caps_ev_w && ps2_make && !caps_down) ? ~capslock : capslock;
+	kb_eff_mods_w = kb_nmods_w | (kb_ncaps_w ? 7'h02 : 7'h00);
+	kb_is_nmi_w   = kbd_enabled && (km_address[3:1] == 3'd0) && ps2_make &&
+	                (kc_rom_q == 7'h26) && (kb_eff_mods_w[4:3] != 2'b00) &&
+	                (kb_eff_mods_w[6:5] == 2'b00) && (kb_eff_mods_w[2:0] == 3'b000);
+
+	kq_push_w = 1'b0;
+	kq_pop_w  = 1'b0;
+	kq_din_w  = 21'd0;
+	if (!reset) begin
+		if (!st_km[6] && !km_reading_lo && !kq_empty && !kq_wait && !(sel_kms && we))
+			kq_pop_w = 1'b1;
+		if (ps2_event) begin
+			if ((kc_rom_q != 7'h58) && !kb_is_nmi_w &&
+			    ((kc_rom_q != 7'd0) || (kb_mb_w != 7'd0) || kb_caps_ev_w)) begin
+				if (kbd_enabled && (st_km[6] || km_reading_lo || !kq_empty || (sel_kms && we)) &&
+				    (!kq_full || kq_pop_w)) begin
+					kq_push_w = 1'b1;
+					kq_din_w  = {1'b1, km_address, 1'b1, kb_eff_mods_w, !ps2_make, kc_rom_q};
+				end
+			end
+		end else if (mouse_event && mouse_enabled) begin
+			if ((st_km[6] || km_reading_lo || !kq_empty || (sel_kms && we)) &&
+			    (!kq_full || kq_pop_w)) begin
+				kq_push_w = 1'b1;
+				kq_din_w  = {1'b0, km_address[3:1], 1'b1, mouse16};
+			end
+		end
+	end
+end
+
 always @(posedge clk) begin
 	sndin_clear <= 0;
 	if (reset) begin
 		st_snd <= 0; st_km <= 0; st_tx <= 0; st_cmd <= 0;
 		kms_data <= 0;
 		km_data <= 0;
+		km_reading_lo <= 0;
+		kq_wr <= 0; kq_rd <= 0; kq_cnt <= 0; kq_wait <= 0;
 		km_address <= 0;
 		km_dev_msk <= 0;
 		mods <= 0;
@@ -538,6 +626,8 @@ always @(posedge clk) begin
 		// Consume the current host strobe during reset, rather than replaying
 		// a stale held F10/key event when the device comes out of reset.
 		ps2_toggle_d <= ps2_key[10];
+		ps2_event    <= 0;
+		ps2_make <= 0; ps2_ext <= 0; ps2_code <= 0;
 		ps2_mouse_tgl_d <= 0;
 		sndout_active <= 0;
         sndout_mode <= 0; repeat_phase <= 0; repeat_frame <= 0;
@@ -554,8 +644,7 @@ always @(posedge clk) begin
 		uspresc <= 0;
 		m_req <= 0;
 		sr_acc <= 0;
-		af_wr <= 0; af_rd <= 0; af_cnt <= 0;
-		m_we <= 0; m_addr <= 0; m_be <= 0; m_din <= 0;
+		af_wr <= 0; af_rd <= 0; af_cnt <= 0; af_rw_haz <= 0;
 	end
 	else begin
 		uspresc <= us_tick ? 1'd0 : uspresc + 1'd1;
@@ -566,18 +655,23 @@ always @(posedge clk) begin
 		// DMA's pushed frame.  m_dout carries {L[15:0], R[15:0]}.
 		//------------------------------------------------------------
 		sr_acc <= sample_tick ? (sr_sum[31:0] - CLK_REAL_HZ) : sr_sum[31:0];
+		af_rw_haz <= 0;
 		if (sample_tick) begin
-            if (!sndout_mode[0]) repeat_phase <= 0;
-            else if (repeat_phase) repeat_phase <= 0;
-            else if (af_pop) repeat_phase <= 1;
-        end
-        if (af_pop) begin
-            repeat_frame <= afifo[af_rd];
-            af_rd <= af_rd + 1'd1;
-        end
+			if (!sndout_mode[0]) repeat_phase <= 0;
+			else if (repeat_phase) repeat_phase <= 0;
+			else if (af_pop) repeat_phase <= 1;
+		end
+		if (af_pop) begin
+			repeat_frame <= af_head;
+			af_rd <= af_rd + 1'd1;
+		end
 		if (af_push) begin
-			afifo[af_wr] <= m_dout;
 			af_wr <= af_wr + 1'd1;
+			if ((af_wr == af_rd_next) &&
+			    !((repeat_phase && !sample_tick) || (sndout_mode[0] && af_pop))) begin
+				repeat_frame <= m_dout;
+				af_rw_haz <= 1'b1;
+			end
 		end
 		case ({af_push, af_pop})
 			2'b10: af_cnt <= af_cnt + 1'd1;
@@ -586,116 +680,126 @@ always @(posedge clk) begin
 		endcase
 
 		//------------------------------------------------------------
-		// keyboard events
+		// keyboard & mouse events (16-entry M10K FIFO behind km_data)
 		//------------------------------------------------------------
-		ps2_toggle_d <= ps2_key[10];
-		if (ps2_event) begin : kbd_ev
-			reg [6:0] mb, nmods, eff_mods;
-			reg [6:0] kc;
-			reg [1:0] nctrl;
-			reg ncaps, caps_event;
-			mb = mod_bit(ps2_ext, ps2_code, swap_cmd_alt);
-			nmods = ps2_make ? (mods | mb) : (mods & ~mb);
-			nctrl = ctrl_down;
-			if (ps2_code == 8'h14) begin
-				nctrl[ps2_ext] = ps2_make;
-				nmods[0] = |nctrl;
-			end
-			ctrl_down <= nctrl;
-			mods <= nmods;
-			caps_event = !ps2_ext && ps2_code == 8'h58;
-			ncaps = capslock;
-			if (caps_event) begin
-				if (ps2_make && !caps_down) ncaps = ~capslock;
-				caps_down <= ps2_make;
-			end
-			capslock <= ncaps;
-			eff_mods = nmods | (ncaps ? 7'h02 : 7'h00);
-			kc = next_key(ps2_ext, ps2_code);
-			// Previous's non-turbo RTC power request goes directly to the
-			// interrupt controller, independently of keyboard polling.
-			if (kc == 7'h58) int_power <= ps2_make;
-			// KMS_MAGIC_NMI_L / _R / _LR (kms.c): Command + backquote raises
-			// INT_NMI without queueing a normal key event.
-			else if (kbd_enabled && (km_address[3:1] == 3'd0) && ps2_make &&
-			         (kc == 7'h26) && (eff_mods[4:3] != 2'b00) &&
-			         (eff_mods[6:5] == 2'b00) && (eff_mods[2:0] == 3'b000)) begin
-				st_km <= st_km | NMI_RECEIVED;
-			end
-			else if ((kc != 0 || mb != 0 || caps_event) && kbd_enabled) begin
-				// kms_keydown()/kms_keyup()
-				km_data <= {4'b0001, km_address, 8'd0,
-				            1'b1, eff_mods,
-				            !ps2_make, kc};
-				kms_interrupt;
-			end
-		end
-		//------------------------------------------------------------
-		// mouse events (kms_mouse_move / kms_mouse_button).  Deferred a
-		// cycle behind a keyboard event so they never share km_data; the
-		// toggle is consumed only when processed, so nothing is dropped.
-		//------------------------------------------------------------
-		else if (mouse_event) begin
-			ps2_mouse_tgl_d <= ps2_mouse[24];
-			if (mouse_enabled) begin
-				km_data <= {4'b0000, km_address[3:1], 1'b1, 8'd0, mouse16};
-				kms_interrupt;
-			end
-		end
+		begin : km_ev_blk
+			reg km_busy;
+			km_busy = st_km[6] || km_reading_lo || !kq_empty || (sel_kms && we);
+			kq_wait <= kq_push_w && (kq_wr == kq_rd_next);
 
-		//------------------------------------------------------------
-		// register reads with side effects
-		//------------------------------------------------------------
-		if (sel_kms & ~we & (addr[3:1] == 3'd4)) begin
-			// KMS_KM_Data_Read: consume the event
-			st_km[7] <= 0;                  // KBD_INT
-			st_km[6] <= 0;                  // KBD_RECEIVED
+			// register reads with side effects: release INT_KEYMOUSE on high
+			// half (0xE008), unlock next queued event after low byte (0xE00B)
+			if (sel_kms && !we) begin
+				if (addr[3:1] == 3'd4) begin
+					st_km[7] <= 1'b0;
+					st_km[6] <= 1'b0;
+				end
+				if ((addr[3:1] == 3'd5) && be[0]) begin
+					st_km[7]      <= 1'b0;
+					st_km[6]      <= 1'b0;
+					km_reading_lo <= 1'b0;
+				end
+			end
+
+			if (kq_pop_w) begin
+				km_data       <= {kq_head[20] ? 4'b0001 : 4'b0000, kq_head[19:16], 8'd0, kq_head[15:0]};
+				km_reading_lo <= 1'b1;
+				kms_interrupt;
+			end
+
+			ps2_toggle_d <= ps2_key[10];
+			ps2_event    <= ps2_raw_ev;
+			if (ps2_raw_ev) begin
+				ps2_make <= ps2_key[9];
+				ps2_ext  <= ps2_key[8];
+				ps2_code <= ps2_key[7:0];
+			end
+
+			if (ps2_event) begin : kbd_ev
+				ctrl_down <= kb_nctrl_w;
+				mods      <= kb_nmods_w;
+				if (kb_caps_ev_w) caps_down <= ps2_make;
+				capslock  <= kb_ncaps_w;
+				if (kc_rom_q == 7'h58) int_power <= ps2_make;
+				else if (kb_is_nmi_w)  st_km <= st_km | NMI_RECEIVED;
+				else if ((kc_rom_q != 7'd0 || kb_mb_w != 7'd0 || kb_caps_ev_w) && kbd_enabled) begin
+					if (!km_busy) begin
+						km_data       <= {4'b0001, km_address, 8'd0,
+						                  1'b1, kb_eff_mods_w, !ps2_make, kc_rom_q};
+						km_reading_lo <= 1'b1;
+						kms_interrupt;
+					end else if (kq_full && !kq_pop_w) begin
+						st_km[5] <= 1'b1;   // KBD_OVERRUN when 16-entry queue is full
+					end
+				end
+			end
+			else if (mouse_event) begin
+				ps2_mouse_tgl_d <= ps2_mouse[24];
+				if (mouse_enabled) begin
+					if (!km_busy) begin
+						km_data       <= {4'b0000, km_address[3:1], 1'b1, 8'd0, mouse16};
+						km_reading_lo <= 1'b1;
+						kms_interrupt;
+					end else if (kq_full && !kq_pop_w) begin
+						st_km[5] <= 1'b1;
+					end
+				end
+			end
+
+			if (kq_push_w) kq_wr <= kq_wr + 4'd1;
+			if (kq_pop_w)  kq_rd <= kq_rd + 4'd1;
+			case ({kq_push_w, kq_pop_w})
+				2'b10: kq_cnt <= kq_cnt + 5'd1;
+				2'b01: kq_cnt <= kq_cnt - 5'd1;
+				default: ;
+			endcase
 		end
 
 		//------------------------------------------------------------
 		// register writes
 		//------------------------------------------------------------
-		if (sel_kms & we) begin : kms_wr
-			reg [3:0] a;
-			reg [7:0] v;
-			integer k;
-			for (k = 0; k < 2; k = k + 1) begin
-				if (k == 0 ? be[1] : be[0]) begin
-					a = {addr[3:1], k[0]};
-					v = k[0] ? wdata[7:0] : wdata[15:8];
-					case (a)
-						4'h0: begin
-							// KMS_Ctrl_Snd_Write
-							if (v[1] && !sndin_active) sndin_clear <= 1;
-							st_snd <= (st_snd & ~(SNDOUT_DMA_ENABLE|SNDIN_DMA_ENABLE))
-							        | (v & (SNDOUT_DMA_ENABLE|SNDIN_DMA_ENABLE));
-							if ((v & SNDOUT_DMA_UNDERRUN) && !sndout_active) begin
-								st_snd <= ((st_snd & ~(SNDOUT_DMA_ENABLE|SNDIN_DMA_ENABLE))
-								        | (v & (SNDOUT_DMA_ENABLE|SNDIN_DMA_ENABLE)))
-								        & ~(SNDOUT_DMA_UNDERRUN|SNDOUT_DMA_REQUEST);
-								snd_underrun <= 0;
-							end
+		if (sel_kms & we) begin
+			if (be[1]) begin
+				case (addr[3:1])
+					3'h0: begin
+						// KMS_Ctrl_Snd_Write
+						if (wdata[9] && !sndin_active) sndin_clear <= 1;
+						st_snd <= (st_snd & ~(SNDOUT_DMA_ENABLE|SNDIN_DMA_ENABLE))
+						        | (wdata[15:8] & (SNDOUT_DMA_ENABLE|SNDIN_DMA_ENABLE));
+						if ((wdata[15:8] & SNDOUT_DMA_UNDERRUN) && !sndout_active) begin
+							st_snd <= ((st_snd & ~(SNDOUT_DMA_ENABLE|SNDIN_DMA_ENABLE))
+							        | (wdata[15:8] & (SNDOUT_DMA_ENABLE|SNDIN_DMA_ENABLE)))
+							        & ~(SNDOUT_DMA_UNDERRUN|SNDOUT_DMA_REQUEST);
+							snd_underrun <= 0;
 						end
-						4'h1: begin
-							// KMS_Ctrl_KM_Write: write-one-to-clear groups
-							if (v & KBD_OVERRUN) st_km <= st_km & ~(KBD_RECEIVED|KBD_OVERRUN|KBD_INT);
-							if (v & NMI_RECEIVED) st_km <= st_km & ~NMI_RECEIVED;
-							if (v & KMS_OVERRUN) st_km <= st_km & ~(KMS_RECEIVED|KMS_OVERRUN|KMS_INT);
+					end
+					3'h1: st_tx <= (st_tx & ~(KMS_ENABLE|TX_LOOP)) | (wdata[15:8] & (KMS_ENABLE|TX_LOOP));
+					3'h2: kms_data[31:24] <= wdata[15:8];
+					3'h3: kms_data[15:8] <= wdata[15:8];
+					default: ;
+				endcase
+			end
+			if (be[0]) begin
+				case (addr[3:1])
+					3'h0: begin
+						// KMS_Ctrl_KM_Write: write-one-to-clear groups
+						if (wdata[7:0] & KBD_OVERRUN) begin
+							st_km <= st_km & ~(KBD_RECEIVED|KBD_OVERRUN|KBD_INT);
+							km_reading_lo <= 1'b0;
+							kq_wr <= 4'd0; kq_rd <= 4'd0; kq_cnt <= 5'd0; kq_wait <= 1'b0;
 						end
-						4'h2: st_tx <= (st_tx & ~(KMS_ENABLE|TX_LOOP)) | (v & (KMS_ENABLE|TX_LOOP));
-						4'h3: st_cmd <= v;
-						4'h4: kms_data[31:24] <= v;
-						4'h5: kms_data[23:16] <= v;
-						4'h6: kms_data[15:8] <= v;
-						4'h7: begin
-							kms_data[7:0] <= v;
-							// KMS_Data_Write executes the pending command
-							kms_command(st_cmd, command_data);
-						end
-						4'h8, 4'h9, 4'hA, 4'hB: ;   // km_data is read only
-						default: ;
-					endcase
-				end
+						if (wdata[7:0] & NMI_RECEIVED) st_km <= st_km & ~NMI_RECEIVED;
+						if (wdata[7:0] & KMS_OVERRUN) st_km <= st_km & ~(KMS_RECEIVED|KMS_OVERRUN|KMS_INT);
+					end
+					3'h1: st_cmd <= wdata[7:0];
+					3'h2: kms_data[23:16] <= wdata[7:0];
+					3'h3: begin
+						kms_data[7:0] <= wdata[7:0];
+						// KMS_Data_Write executes the pending command
+						kms_command(st_cmd, command_data);
+					end
+					default: ;
+				endcase
 			end
 		end
 
@@ -746,7 +850,7 @@ always @(posedge clk) begin
 					else begin
 						st_snd <= st_snd | SNDOUT_DMA_UNDERRUN | SNDOUT_DMA_REQUEST;
 						snd_underrun <= 1;
-						poll <= 16'd100;
+						poll <= 7'd100;
 					end
 				end
 			end
@@ -756,9 +860,6 @@ always @(posedge clk) begin
 			if (s_next >= s_limit || !s_csr[0] || !sndout_active || output_cancel) est <= E_IDLE;
 			else begin
 				m_req <= 1;
-				m_we <= 0;
-				m_be <= 4'hF;
-				m_addr <= s_next[31:2];
 				est <= E_ACK;
 			end
 		end
@@ -789,7 +890,7 @@ always @(posedge clk) begin
 		default: est <= E_IDLE;
 		endcase
         if (output_flush) begin
-            af_wr <= 0; af_rd <= 0; af_cnt <= 0;
+            af_wr <= 0; af_rd <= 0; af_cnt <= 0; af_rw_haz <= 0;
             repeat_phase <= 0; repeat_frame <= 0;
         end
         if (output_cancel && m_req && !m_ack && !m_err) dma_cancelled <= 1;
@@ -797,7 +898,9 @@ always @(posedge clk) begin
         // KMS reset stops codec activity, but preserves DMA registers.
         if (kms_reset_command) begin
             st_snd <= 0; st_km <= 0; st_tx <= 0; st_cmd <= 0;
-            kms_data <= 0; km_data <= 0; km_address <= 0; km_dev_msk <= 0;
+            kms_data <= 0; km_data <= 0; km_reading_lo <= 0;
+            kq_wr <= 0; kq_rd <= 0; kq_cnt <= 0; kq_wait <= 0;
+            km_address <= 0; km_dev_msk <= 0;
             mods <= 0; capslock <= 0; ctrl_down <= 0; caps_down <= 0;
             // A KMS command reset does not release the separate power key.
             sndout_active <= 0; sndin_active <= 0; sndin_clear <= 1;
@@ -818,65 +921,39 @@ module next_sound_output (
     input [5:0] attenuation_l, attenuation_r,
     output reg signed [15:0] audio_l, audio_r
 );
-function automatic [16:0] gain(input [5:0] attenuation);
-    begin
-        case (attenuation)
-            6'd0: gain = 17'd65536;
-            6'd1: gain = 17'd52057;
-            6'd2: gain = 17'd41350;
-            6'd3: gain = 17'd32846;
-            6'd4: gain = 17'd26090;
-            6'd5: gain = 17'd20724;
-            6'd6: gain = 17'd16462;
-            6'd7: gain = 17'd13076;
-            6'd8: gain = 17'd10387;
-            6'd9: gain = 17'd8250;
-            6'd10: gain = 17'd6554;
-            6'd11: gain = 17'd5206;
-            6'd12: gain = 17'd4135;
-            6'd13: gain = 17'd3285;
-            6'd14: gain = 17'd2609;
-            6'd15: gain = 17'd2072;
-            6'd16: gain = 17'd1646;
-            6'd17: gain = 17'd1308;
-            6'd18: gain = 17'd1039;
-            6'd19: gain = 17'd825;
-            6'd20: gain = 17'd655;
-            6'd21: gain = 17'd521;
-            6'd22: gain = 17'd414;
-            6'd23: gain = 17'd328;
-            6'd24: gain = 17'd261;
-            6'd25: gain = 17'd207;
-            6'd26: gain = 17'd165;
-            6'd27: gain = 17'd131;
-            6'd28: gain = 17'd104;
-            6'd29: gain = 17'd83;
-            6'd30: gain = 17'd66;
-            6'd31: gain = 17'd52;
-            6'd32: gain = 17'd41;
-            6'd33: gain = 17'd33;
-            6'd34: gain = 17'd26;
-            6'd35: gain = 17'd21;
-            6'd36: gain = 17'd16;
-            6'd37: gain = 17'd13;
-            6'd38: gain = 17'd10;
-            6'd39: gain = 17'd8;
-            6'd40: gain = 17'd7;
-            6'd41: gain = 17'd5;
-            6'd42: gain = 17'd4;
-            default: gain = 0; // 43 and above are mute
-        endcase
-    end
-endfunction
+(* ramstyle = "M10K" *) reg [16:0] gain_rom [0:63];
+integer gi;
+initial begin
+    for (gi = 0; gi < 64; gi = gi + 1) gain_rom[gi] = 17'd0;
+    gain_rom[0]  = 17'd65536; gain_rom[1]  = 17'd52057; gain_rom[2]  = 17'd41350; gain_rom[3]  = 17'd32846;
+    gain_rom[4]  = 17'd26090; gain_rom[5]  = 17'd20724; gain_rom[6]  = 17'd16462; gain_rom[7]  = 17'd13076;
+    gain_rom[8]  = 17'd10387; gain_rom[9]  = 17'd8250;  gain_rom[10] = 17'd6554;  gain_rom[11] = 17'd5206;
+    gain_rom[12] = 17'd4135;  gain_rom[13] = 17'd3285;  gain_rom[14] = 17'd2609;  gain_rom[15] = 17'd2072;
+    gain_rom[16] = 17'd1646;  gain_rom[17] = 17'd1308;  gain_rom[18] = 17'd1039;  gain_rom[19] = 17'd825;
+    gain_rom[20] = 17'd655;   gain_rom[21] = 17'd521;   gain_rom[22] = 17'd414;   gain_rom[23] = 17'd328;
+    gain_rom[24] = 17'd261;   gain_rom[25] = 17'd207;   gain_rom[26] = 17'd165;   gain_rom[27] = 17'd131;
+    gain_rom[28] = 17'd104;   gain_rom[29] = 17'd83;    gain_rom[30] = 17'd66;    gain_rom[31] = 17'd52;
+    gain_rom[32] = 17'd41;    gain_rom[33] = 17'd33;    gain_rom[34] = 17'd26;    gain_rom[35] = 17'd21;
+    gain_rom[36] = 17'd16;    gain_rom[37] = 17'd13;    gain_rom[38] = 17'd10;    gain_rom[39] = 17'd8;
+    gain_rom[40] = 17'd7;     gain_rom[41] = 17'd5;     gain_rom[42] = 17'd4;
+end
 reg [2:0] valid;
 reg use_filter, muted;
-reg [16:0] gain_l, gain_r;
-reg signed [27:0] input_l, input_r, previous_l, previous_r;
-reg signed [27:0] history_l, history_r, filtered_l, filtered_r;
-reg signed [45:0] p0_l, p1_l, p2_l, p0_r, p1_r, p2_r;
-reg signed [45:0] volume_l, volume_r;
-wire signed [47:0] sum_l = {{2{p0_l[45]}},p0_l} + {{2{p1_l[45]}},p1_l} + {{2{p2_l[45]}},p2_l};
-wire signed [47:0] sum_r = {{2{p0_r[45]}},p0_r} + {{2{p1_r[45]}},p1_r} + {{2{p2_r[45]}},p2_r};
+reg [5:0]  att_r_hold;
+reg [16:0] gain_q;
+always @(posedge clk) gain_q <= gain_rom[sample_strobe ? attenuation_l : att_r_hold];
+
+reg signed [15:0] in_r_hold, in_s1, prev_l, prev_r, audio_l_pend;
+reg signed [27:0] history_l, history_r;
+reg signed [33:0] p0_s, p1_s;
+reg signed [45:0] p2_s, vol_p;
+
+wire signed [15:0] in_cur   = sample_strobe ? $signed(frame[31:16]) : in_r_hold;
+wire signed [15:0] prev_cur = sample_strobe ? prev_l : prev_r;
+wire signed [27:0] hist_cur = sample_strobe ? history_l : history_r;
+wire signed [47:0] sum_s = {{2{p0_s[33]}}, p0_s, 12'd0} +
+                           {{2{p1_s[33]}}, p1_s, 12'd0} +
+                           {{2{p2_s[45]}}, p2_s};
 function automatic signed [27:0] filter_clip(input signed [47:0] sum);
     reg signed [47:0] value;
     begin
@@ -898,40 +975,47 @@ function automatic signed [15:0] volume_clip(input signed [45:0] product);
         else volume_clip = value[15:0];
     end
 endfunction
+
+wire signed [27:0] clip_s = filter_clip(sum_s);
+wire signed [27:0] filt_s = use_filter ? clip_s : {in_s1, 12'd0};
+
 always @(posedge clk) begin
+    if (sample_strobe || valid[0]) begin
+        p0_s  <= in_cur * 18'sd60287;
+        p1_s  <= prev_cur * -18'sd11511;
+        p2_s  <= hist_cur * 18'sd82296;
+        in_s1 <= in_cur;
+    end
+    if (sample_strobe) begin
+        use_filter <= deemphasis;
+        muted      <= mute;
+        att_r_hold <= attenuation_r;
+        in_r_hold  <= $signed(frame[15:0]);
+    end
+    if (valid[0] || valid[1]) begin
+        vol_p <= filt_s * $signed({1'b0, gain_q});
+    end
+    if (valid[1]) begin
+        audio_l_pend <= muted ? 16'sd0 : volume_clip(vol_p);
+    end
     if (reset) begin
-        valid <= 0; use_filter <= 0; muted <= 0;
-        gain_l <= 0; gain_r <= 0;
-        input_l <= 0; input_r <= 0; previous_l <= 0; previous_r <= 0;
-        history_l <= 0; history_r <= 0; filtered_l <= 0; filtered_r <= 0;
-        p0_l <= 0; p1_l <= 0; p2_l <= 0; p0_r <= 0; p1_r <= 0; p2_r <= 0;
-        volume_l <= 0; volume_r <= 0; audio_l <= 0; audio_r <= 0;
+        valid     <= 0;
+        prev_l    <= 0; prev_r    <= 0;
+        history_l <= 0; history_r <= 0;
+        audio_l   <= 0; audio_r   <= 0;
     end else begin
-        valid <= {valid[1:0],sample_strobe};
-        if (sample_strobe) begin
-            use_filter <= deemphasis; muted <= mute;
-            gain_l <= gain(attenuation_l); gain_r <= gain(attenuation_r);
-            input_l <= {frame[31:16],12'd0}; input_r <= {frame[15:0],12'd0};
-            p0_l <= $signed({frame[31:16],12'd0}) * 18'sd60287;
-            p0_r <= $signed({frame[15:0],12'd0}) * 18'sd60287;
-            p1_l <= previous_l * -18'sd11511; p1_r <= previous_r * -18'sd11511;
-            p2_l <= history_l * 18'sd82296; p2_r <= history_r * 18'sd82296;
-            previous_l <= deemphasis ? {frame[31:16],12'd0} : 28'd0;
-            previous_r <= deemphasis ? {frame[15:0],12'd0} : 28'd0;
-        end
+        valid <= {valid[1:0], sample_strobe};
+        if (sample_strobe) prev_l <= deemphasis ? $signed(frame[31:16]) : 16'sd0;
         if (valid[0]) begin
-            filtered_l <= use_filter ? filter_clip(sum_l) : input_l;
-            filtered_r <= use_filter ? filter_clip(sum_r) : input_r;
-            history_l <= use_filter ? filter_clip(sum_l) : 28'd0;
-            history_r <= use_filter ? filter_clip(sum_r) : 28'd0;
+            prev_r    <= use_filter ? in_r_hold : 16'sd0;
+            history_l <= use_filter ? clip_s : 28'sd0;
         end
         if (valid[1]) begin
-            volume_l <= filtered_l * $signed({1'b0,gain_l});
-            volume_r <= filtered_r * $signed({1'b0,gain_r});
+            history_r <= use_filter ? clip_s : 28'sd0;
         end
         if (valid[2]) begin
-            audio_l <= muted ? 16'sd0 : volume_clip(volume_l);
-            audio_r <= muted ? 16'sd0 : volume_clip(volume_r);
+            audio_l <= audio_l_pend;
+            audio_r <= muted ? 16'sd0 : volume_clip(vol_p);
         end
     end
 end
