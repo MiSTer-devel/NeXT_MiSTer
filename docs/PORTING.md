@@ -121,8 +121,10 @@ passed path, about 5 minutes):
   from byte-wide arrays coded on the same template, because byte-lane
   writes into one 16-bit array and 1-write-2-read patterns either do
   not infer or get duplicated by Quartus 17.
-- MWF mirrors (memory write functions 1-3, raster ops) are plain
-  writes for now; function 0 (copy) is correct by construction.
+- MWF mirrors (`0x0C..0x0F` VRAM and `0x10..0x1F` main RAM) implement all
+  four 2-bit Porter-Duff raster ops (`AB`, `ceil(A+B)`, `(1-A)B`, `A+B-AB`),
+  constant readbacks (`MWF0 = 0xFFFFFFFF`, `MWF1..3 = 0`), and canonical
+  `0x04..0x07` D-cache snoop invalidation on RAM MWF writes.
 
 ## Roadmap to a booting system
 

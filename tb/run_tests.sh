@@ -169,6 +169,7 @@ run tb_boot_mounts "$WORK/vl_tb_next_boot/tb_next_boot" +mountpolicy
 run tb_boot_noet "$WORK/vl_tb_next_boot/tb_next_boot" +netoff
 run tb_recording "$WORK/vl_tb_next_recording/tb_next_recording"
 run tb_recording_abort "$WORK/vl_tb_next_recording/tb_next_recording" +abortonly
+run tb_mwf       "$WORK/vl_tb_next_recording/tb_next_recording" +mwf
 
 if [ "${1:-}" = "post" ]; then
 	echo "--- full power-on system test (about 30 minutes, host-dependent) ---"
