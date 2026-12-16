@@ -23,27 +23,39 @@ module next_snd_in #(
 	output reg [31:0] m_din,
 	input m_ack, m_err
 );
+localparam ACC_W = $clog2(CLK_REAL_HZ);
+
 reg [7:0] csr;
 reg [31:0] next_ptr, limit_ptr, start_ptr, stop_ptr;
-reg [31:0] saved [0:3];
-reg [31:0] sample_acc;
+// Only saved_limit (0x4074) is updated by the sound-in DMA engine; the
+// other three saved-pointer slots fall through to next_dma_stub's BRAM.
+reg [31:0] saved_limit;
+reg [ACC_W-1:0] sample_acc;
 reg [1:0] sample_count;
 reg [23:0] samples;
 reg cancelled;
 // Same-clock completion must survive an acknowledgement of an older one.
 reg completion_event;
 
-wire [32:0] sample_sum = {1'b0, sample_acc} + 33'd8012;
-wire sample_tick = sample_sum >= CLK_REAL_HZ;
+wire [ACC_W:0] sample_sum = {1'b0, sample_acc} + (ACC_W+1)'(8012);
+wire [ACC_W:0] sample_rem = sample_sum - (ACC_W+1)'(CLK_REAL_HZ);
+wire sample_tick = !sample_rem[ACC_W];
+
 wire [7:0] csr_cmd = (be[1] ? wdata[15:8] : 8'd0) |
                      (be[0] ? wdata[7:0] : 8'd0);
 wire csr_write = sel_csr && we && !addr[1];
 wire csr_reset = csr_write && csr_cmd[4];
-wire bad_window = |next_ptr[1:0] || |limit_ptr[1:0] || next_ptr > limit_ptr;
-wire [31:0] pointer_q = (addr[3:2] == 0) ? next_ptr :
-                        (addr[3:2] == 1) ? limit_ptr :
-                        (addr[3:2] == 2) ? start_ptr : stop_ptr;
-wire [31:0] read_q = sel_sptr ? saved[addr[3:2]] : sel_ini ? next_ptr : pointer_q;
+
+wire [32:0] ptr_diff = {1'b0, next_ptr} - {1'b0, limit_ptr};
+wire ptr_lt_lim = ptr_diff[32];
+wire ptr_eq_lim = (ptr_diff == 33'd0);
+wire bad_window = |next_ptr[1:0] || |limit_ptr[1:0] || (!ptr_lt_lim && !ptr_eq_lim);
+wire [31:0] next_p4 = {next_ptr[31:2] + 30'd1, next_ptr[1:0]};
+
+wire [31:0] pointer_q = (addr[3:2] == 2'd0) ? next_ptr :
+                        (addr[3:2] == 2'd1) ? limit_ptr :
+                        (addr[3:2] == 2'd2) ? start_ptr : stop_ptr;
+wire [31:0] read_q = sel_sptr ? saved_limit : sel_ini ? next_ptr : pointer_q;
 assign rdata = sel_csr ? (addr[1] ? 16'd0 : {csr, 8'd0}) :
                (addr[1] ? read_q[15:0] : read_q[31:16]);
 assign int_dma = csr[3];
@@ -69,6 +81,8 @@ function automatic [7:0] encode_ulaw;
 		encode_ulaw = ~{pcm[15], exponent, mantissa};
 	end
 endfunction
+
+wire [7:0] ulaw_byte = encode_ulaw(audio_in);
 
 function automatic [31:0] merge_word;
 	input [31:0] old;
@@ -111,13 +125,12 @@ task automatic bus_exception;
 	end
 endtask
 
-integer i;
 always @(posedge clk) begin
 	completion_event = 0;
 	if (reset) begin
 		csr <= 0;
 		next_ptr <= 0; limit_ptr <= 0; start_ptr <= 0; stop_ptr <= 0;
-		for (i=0; i<4; i=i+1) saved[i] <= 0;
+		saved_limit <= 0;
 		sample_acc <= 0; sample_count <= 0;
 		samples <= 0; m_din <= 0;
 		request_status <= 0; overrun <= 0;
@@ -127,16 +140,16 @@ always @(posedge clk) begin
 			sample_acc <= 0;
 			sample_count <= 0;
 		end else begin
-			sample_acc <= sample_tick ? sample_sum[31:0] - CLK_REAL_HZ : sample_sum[31:0];
+			sample_acc <= sample_tick ? sample_rem[ACC_W-1:0] : sample_sum[ACC_W-1:0];
 			if (sample_tick) begin
 				sample_count <= sample_count + 1'd1;
-				samples <= {samples[15:0], encode_ulaw(audio_in)};
+				samples <= {samples[15:0], ulaw_byte};
 				if (sample_count == 3) begin
 					request_status <= 1;
 					if (!csr[0] || m_req) overrun <= 1;
-					else if (!bad_window && next_ptr < limit_ptr && !csr_reset) begin
+					else if (!bad_window && ptr_lt_lim && !csr_reset) begin
 						m_addr <= next_ptr[31:2];
-						m_din <= {samples, encode_ulaw(audio_in)};
+						m_din <= {samples, ulaw_byte};
 						m_req <= 1;
 						cancelled <= 0;
 					end
@@ -153,24 +166,24 @@ always @(posedge clk) begin
 			if (!cancelled && !csr_reset) begin
 				if (m_err) bus_exception;
 				else begin
-					next_ptr <= next_ptr + 32'd4;
-					saved[1] <= next_ptr + 32'd4;
-					if (next_ptr + 32'd4 == limit_ptr) complete_segment;
+					next_ptr <= next_p4;
+					saved_limit <= next_p4;
+					if (next_p4 == limit_ptr) complete_segment;
 				end
 			end
 		end else if (!m_req && csr[0] && !csr_reset) begin
 			if (bad_window) bus_exception;
-			else if (next_ptr == limit_ptr) complete_segment;
+			else if (ptr_eq_lim) complete_segment;
 		end
 
-		if (sel_sptr && we)
-			saved[addr[3:2]] <= merge_word(saved[addr[3:2]], addr[1], be, wdata);
+		if (sel_sptr && we && (addr[3:2] == 2'd1))
+			saved_limit <= merge_word(saved_limit, addr[1], be, wdata);
 		if (sel_ptr && we) begin
 			case (addr[3:2])
-				0: next_ptr <= merge_word(next_ptr, addr[1], be, wdata);
-				1: limit_ptr <= merge_word(limit_ptr, addr[1], be, wdata);
-				2: start_ptr <= merge_word(start_ptr, addr[1], be, wdata);
-				3: stop_ptr <= merge_word(stop_ptr, addr[1], be, wdata);
+				2'd0: next_ptr <= merge_word(next_ptr, addr[1], be, wdata);
+				2'd1: limit_ptr <= merge_word(limit_ptr, addr[1], be, wdata);
+				2'd2: start_ptr <= merge_word(start_ptr, addr[1], be, wdata);
+				2'd3: stop_ptr <= merge_word(stop_ptr, addr[1], be, wdata);
 			endcase
 		end
 		if (sel_ini && we)

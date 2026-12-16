@@ -893,7 +893,7 @@ wire io_sn_ptr = sel_io && (io_off[16:4] == 13'h404);           // 0x04040-0x040
 wire io_sn_ini = sel_io && (io_off[16:2] == 15'h1090);          // 0x04240-0x04243
 wire io_snd    = io_kms | io_sn_csr | io_sn_ptr | io_sn_ini;
 wire io_si_csr = sel_io && (io_off[16:2] == 15'h0020);          // 0x00080-0x00083
-wire io_si_sptr= sel_io && (io_off[16:4] == 13'h407);           // 0x04070-0x0407f
+wire io_si_sptr= sel_io && (io_off[16:2] == 15'h101d);          // 0x04074-0x04077 (saved limit; others use next_dma_stub)
 wire io_si_ptr = sel_io && (io_off[16:4] == 13'h408);           // 0x04080-0x0408f
 wire io_si_ini = sel_io && (io_off[16:2] == 15'h10a0);          // 0x04280-0x04283
 wire io_sndin  = io_si_csr | io_si_sptr | io_si_ptr | io_si_ini;

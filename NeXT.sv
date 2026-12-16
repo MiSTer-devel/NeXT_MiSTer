@@ -210,20 +210,18 @@ always @(posedge clk_sys) if (rom_download) rom_loaded <= 1;
 reg  reset = 1;
 always @(posedge clk_sys) reset <= RESET | status[0] | buttons[1] | rom_download | ~rom_loaded;
 
-// The sound input (codec input DMA channel and the board's ADC) is a
-// build option: NEXT_SND_IN=1 in the qsf's VERILOG_MACRO list puts it in
-// (~620 ALMs); the default build leaves it out for the fitter's sake at
-// 92% ALMs.  The "Audio input" OSD option is then without effect.
+// Codec sound input (CHANNEL_SOUNDIN 0x80 + LTC2308 ADC 321-tap M10K FIR) is
+// enabled by default; define NEXT_NO_SND_IN=1 only for stripped area builds.
 wire signed [15:0] adc_audio_in;
-`ifdef NEXT_SND_IN
+`ifdef NEXT_NO_SND_IN
+localparam SND_IN_EN = 0;
+assign adc_audio_in = 16'sd0;
+`else
 localparam SND_IN_EN = 1;
 next_audio_adc #(.CLK_REAL_HZ(28000000)) adc_input
 (
 	.clk(clk_sys), .reset(reset), .ADC_BUS(ADC_BUS), .audio_in(adc_audio_in)
 );
-`else
-localparam SND_IN_EN = 0;
-assign adc_audio_in = 16'sd0;
 `endif
 
 ///////////////////////   SYSTEM    //////////////////////////////
