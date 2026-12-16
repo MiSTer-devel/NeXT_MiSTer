@@ -8,15 +8,19 @@
 
 struct fileTYPE
 {
-	FILE   *fp;
+	union { FILE *fp; FILE *filp; };
+	int     mode;
+	int     type;
 	int64_t size;
 	char    name[1024];
+	char    path[1024];
 	bool opened() const { return fp != nullptr; }
 };
 
 int  FileOpen(fileTYPE *f, const char *name, int mode = 0);
 int  FileSeek(fileTYPE *f, int64_t offset, int origin);
 int  FileReadAdv(fileTYPE *f, void *buf, int length, int failres = 0);
+int  FileWriteAdv(fileTYPE *f, const void *buf, int length, int failres = 0);
 void FileClose(fileTYPE *f);
 
 #endif
