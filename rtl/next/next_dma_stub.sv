@@ -39,6 +39,14 @@ module next_dma_stub
 reg [7:0] regs_hi [0:2047];
 reg [7:0] regs_lo [0:2047];
 
+integer init_i;
+initial begin
+	for (init_i = 0; init_i < 2048; init_i = init_i + 1) begin
+		regs_hi[init_i] = 8'h00;
+		regs_lo[init_i] = 8'h00;
+	end
+end
+
 wire is_regs = addr[14];         // 0x4000 and up
 wire [10:0] rindex = addr[11:1];
 

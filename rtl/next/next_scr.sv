@@ -97,7 +97,10 @@ assign softint2   = scr2_0[1];
 // MC68HC68T1 RTC and NVRAM
 //----------------------------------------------------------------------------
 
-reg  [7:0] nvram [0:31];
+// Store the 32-byte battery-backed NVRAM image in a single-port M10K instead
+// of 256 flip-flops plus 32:1 byte-read and 15-port checksum mux trees.
+(* ramstyle = "M10K" *) reg [7:0] nvram [0:31];
+reg  [7:0] nvram_q;
 reg  [7:0] rtc_addr;
 reg  [4:0] rtc_phase;            // 0..16, matches 'phase' in rtcnvram.c
 reg  [7:0] rtc_val;
@@ -123,19 +126,22 @@ endfunction
 // clock register read, rtc_get_clock() in rtcnvram.c
 function [7:0] clock_get;
 	input [7:0] a;
-	case (a[6:0])
-		7'h20: clock_get = t_sec;
-		7'h21: clock_get = t_min;
-		7'h22: clock_get = t_hour;
-		7'h23: clock_get = t_wday;
-		7'h24: clock_get = t_mday;
-		7'h25: clock_get = t_month;
-		7'h26: clock_get = t_year;
-		7'h30: clock_get = 8'h00;      // status
-		7'h31: clock_get = clkctrl;
-		7'h32: clock_get = intctrl;
-		default: clock_get = 8'h00;
-	endcase
+	begin
+		if (a[6] || !a[5] || a[3])
+			clock_get = 8'h00;
+		else case ({a[4], a[2:0]})
+			4'h0: clock_get = t_sec;
+			4'h1: clock_get = t_min;
+			4'h2: clock_get = t_hour;
+			4'h3: clock_get = t_wday;
+			4'h4: clock_get = t_mday;
+			4'h5: clock_get = t_month;
+			4'h6: clock_get = t_year;
+			4'h9: clock_get = clkctrl;
+			4'hA: clock_get = intctrl;
+			default: clock_get = 8'h00;
+		endcase
+	end
 endfunction
 
 // serial engine state advance happens on SCR2 byte 2 writes below
@@ -162,11 +168,12 @@ wire rtc_bit_in = w_scr2_2[2];
 wire [4:0] next_phase = rtc_phase + 5'd1;
 wire       rtc_is_write = rtc_addr[7];
 wire       rtc_is_clock = rtc_addr[5];
-wire [7:0] rtc_load = rtc_is_clock ? clock_get(rtc_addr) : nvram[rtc_addr[4:0]];
+wire [7:0] rtc_load = rtc_is_clock ? clock_get(rtc_addr) : nvram_q;
+wire [7:0] rtc_wr_byte = {rtc_val[6:0], rtc_bit_in};
 `ifdef VERILATOR
 // +rtctrace: every clock-register access the guest makes
 always @(posedge clk) if (rtc_step && next_phase == 5'd16 && rtc_is_write && rtc_is_clock && $test$plusargs("rtctrace"))
-	$display("[%0t] RTC: guest WRITES reg %h = %h", $time, rtc_addr, {rtc_val_cur[6:0], rtc_bit_in});
+	$display("[%0t] RTC: guest WRITES reg %h = %h", $time, rtc_addr, rtc_wr_byte);
 always @(posedge clk) if (rtc_step && next_phase == 5'd9 && !rtc_is_write && rtc_is_clock && $test$plusargs("rtctrace"))
 	$display("[%0t] RTC: guest reads reg %h = %h", $time, rtc_addr, rtc_load);
 `endif
@@ -175,9 +182,6 @@ always @(posedge clk) if (rtc_step && next_phase == 5'd9 && !rtc_is_write && rtc
 wire [7:0] rtc_val_cur = (next_phase == 5'd9 && !rtc_is_write) ? rtc_load : rtc_val;
 wire [3:0] rtc_bit_idx = 5'd16 - next_phase;
 wire       rtc_bit_out = rtc_is_write ? rtc_bit_in : rtc_val_cur[rtc_bit_idx[2:0]];
-wire [7:0] rtc_wr_byte = {rtc_val_cur[6:0], rtc_bit_in};
-
-integer i;
 
 // 0 = Auto, 1 = Disk, 2 = Floppy, 3 = Network, 4 = ROM Default,
 // 5 = Optical, 6 = CD-ROM.  nvram_init() in the reference spells the
@@ -238,20 +242,30 @@ function automatic [7:0] boot_byte;
 endfunction
 
 // Previous's nvram_checksum(): 16-bit one's-complement sum over bytes
-// 0-29, complemented.  Computed one 16-bit add per clock over the live
-// image after the command bytes have landed (15 clocks plus the fold,
-// far inside the ROM's first RTC access); the combinational version was
-// fifteen adders for a value written once per reset.
+// 0-29, complemented.  Single-pass sequencer writes OSD command bytes into
+// the single-port M10K NVRAM while accumulating the checksum over bytes 0-29
+// (33 clocks total, far inside the ROM's first RTC access).
 reg         ck_run = 1'b0;
-reg   [4:0] ck_k = 5'd0;
+reg   [5:0] ck_idx = 6'd0;
 reg  [19:0] ck_sum = 20'd0;
+reg   [2:0] ck_bootdev = 3'd4;
+reg   [1:0] ck_cdu = 2'd0;
+reg         ck_verbose = 1'b0;
+reg         ck_prev_valid = 1'b0;
+reg         ck_prev_ovw = 1'b0;
+reg         ck_prev_odd = 1'b0;
+reg   [7:0] ck_prev_byte = 8'h00;
 wire [16:0] ck_f1  = {1'b0, ck_sum[15:0]} + {13'd0, ck_sum[19:16]};
 wire [16:0] ck_f2  = {1'b0, ck_f1[15:0]} + {16'd0, ck_f1[16]};
 wire [15:0] ck_out = ~ck_f2[15:0];
 
 // Full defaults exist only at FPGA configuration, just as battery-backed
 // storage acquires an initial image only when the core itself starts.
+`ifdef VERILATOR
 reg force_4b = 1'b0;
+`else
+wire force_4b = 1'b0;
+`endif
 integer init_i;
 initial begin
 	for (init_i = 0; init_i < 32; init_i = init_i + 1) nvram[init_i] = 8'h00;
@@ -275,44 +289,74 @@ initial begin
 end
 
 reg boot_init = 1'b1;
+
+wire       rtc_nvram_we = !reset && !(scr2_we && addr1 && be[1] && !w_scr2_2[0]) &&
+                          rtc_step && (next_phase == 5'd16) && rtc_is_write && !rtc_is_clock;
+wire       ck_active    = ck_run && !(boot_init || config_reset);
+wire       ck_is_ovw    = (!force_4b && (ck_idx == 6'd14)) ||
+                          ((ck_idx >= 6'd18) && (ck_idx < 6'd30));
+// Toggle VERBOSE_POT (bit 3 = 0x08) on top of the ROM's quiet POST default (0x11).
+wire [7:0] ck_ovw_byte  = (ck_idx == 6'd14) ? (ck_verbose ? 8'h19 : 8'h11)
+                                            : boot_byte(ck_idx[4:0], ck_bootdev, ck_cdu);
+wire [7:0] ck_acc_byte  = ck_prev_ovw ? ck_prev_byte : nvram_q;
+wire [4:0] nvram_addr   = ck_active ? ((ck_idx == 6'd31) ? 5'd30 :
+                                       (ck_idx == 6'd32) ? 5'd31 : ck_idx[4:0])
+                                    : rtc_addr[4:0];
+wire       nvram_we     = ck_active ? (((ck_idx < 6'd30) && ck_is_ovw) ||
+                                       (ck_idx == 6'd31) || (ck_idx == 6'd32))
+                                    : rtc_nvram_we;
+wire [7:0] nvram_wdata  = ck_active ? ((ck_idx == 6'd31) ? ck_out[15:8] :
+                                       (ck_idx == 6'd32) ? ck_out[7:0]  : ck_ovw_byte)
+                                    : rtc_wr_byte;
+
+always @(posedge clk) begin
+	if (nvram_we) nvram[nvram_addr] <= nvram_wdata;
+	nvram_q <= nvram[nvram_addr];
+end
+
 reg rtc_seeded = 1'b0;
 reg ts_flag = 1'b0;
 // epoch -> calendar, one subtraction per clock (about 21,000 clocks for
 // 2026, well inside the ROM's first RTC access): days and the weekday,
-// then hours, minutes, seconds, then years from 1970 and months
-localparam CV_IDLE = 3'd0, CV_DAYS = 3'd1, CV_HOURS = 3'd2, CV_MINS = 3'd3,
-           CV_YEARS = 3'd4, CV_MONTHS = 3'd5, CV_DONE = 3'd6;
-reg  [2:0] cv_st = CV_IDLE;
+// then hours, minutes, seconds, then years from 1970, months and mday,
+// advancing BCD outputs directly with one shared bcd_inc and shared carry chains.
+localparam CV_IDLE   = 4'd0, CV_DAYS   = 4'd1, CV_HOURS = 4'd2, CV_MINS = 4'd3,
+           CV_SECS   = 4'd4, CV_YEARS  = 4'd5, CV_MONTHS= 4'd6, CV_MDAY = 4'd7,
+           CV_DONE   = 4'd8;
+reg  [3:0] cv_st = CV_IDLE;
 reg [31:0] cv_secs = 0;
 reg [15:0] cv_days = 0;
 reg  [2:0] cv_wday = 0;    // 0 = Sunday
-reg  [4:0] cv_hour = 0;
-reg  [5:0] cv_min = 0;
 reg  [7:0] cv_year = 0;    // years since 1970
-reg  [3:0] cv_mon = 0;     // 0 = January
+reg  [7:0] cv_sec_bcd = 0, cv_min_bcd = 0, cv_hour_bcd = 0;
+reg  [7:0] cv_mday_bcd = 8'h01, cv_mon_bcd = 8'h01, cv_yy_bcd = 8'h70;
 wire [11:0] cv_yfull = 12'd1970 + {4'd0, cv_year};
 wire        cv_leap  = (cv_yfull[1:0] == 2'd0) && (cv_yfull != 12'd2100);
 wire  [8:0] cv_ylen  = cv_leap ? 9'd366 : 9'd365;
 reg   [4:0] cv_mlen;
-always @(*) case (cv_mon)
-	4'd1: cv_mlen = cv_leap ? 5'd29 : 5'd28;
-	4'd3, 4'd5, 4'd8, 4'd10: cv_mlen = 5'd30;
+always @(*) case (cv_mon_bcd)
+	8'h02: cv_mlen = cv_leap ? 5'd29 : 5'd28;
+	8'h04, 8'h06, 8'h09, 8'h11: cv_mlen = 5'd30;
 	default: cv_mlen = 5'd31;
 endcase
-function [7:0] to_bcd;   // 0..99
-	input [6:0] v;
-	reg [3:0] tens;
-	reg [6:0] rest;
-	begin
-		tens = (v >= 7'd90) ? 4'd9 : (v >= 7'd80) ? 4'd8 : (v >= 7'd70) ? 4'd7 :
-		       (v >= 7'd60) ? 4'd6 : (v >= 7'd50) ? 4'd5 : (v >= 7'd40) ? 4'd4 :
-		       (v >= 7'd30) ? 4'd3 : (v >= 7'd20) ? 4'd2 : (v >= 7'd10) ? 4'd1 : 4'd0;
-		rest = v - {tens, 3'd0} - {2'd0, tens, 1'b0};   // v - tens*10
-		to_bcd = {tens, rest[3:0]};
-	end
-endfunction
-wire [7:0] cv_yy = (cv_year >= 8'd130) ? cv_year - 8'd130 :
-                   (cv_year >= 8'd30)  ? cv_year - 8'd30  : cv_year + 8'd70;   // (1970+y) mod 100
+
+wire [31:0] cv_sec_step = (cv_st == CV_DAYS)  ? 32'd86400 :
+                          (cv_st == CV_HOURS) ? 32'd3600  :
+                          (cv_st == CV_MINS)  ? 32'd60    : 32'd1;
+wire [32:0] cv_sec_sub  = {1'b0, cv_secs} - {1'b0, cv_sec_step};
+wire        cv_sec_ge   = !cv_sec_sub[32];
+
+wire [15:0] cv_day_step = (cv_st == CV_YEARS)  ? {7'd0, cv_ylen} :
+                          (cv_st == CV_MONTHS) ? {11'd0, cv_mlen} : 16'd1;
+wire [16:0] cv_day_sub  = {1'b0, cv_days} - {1'b0, cv_day_step};
+wire        cv_day_ge   = !cv_day_sub[16];
+
+wire  [7:0] cv_bcd_in   = (cv_st == CV_HOURS)  ? cv_hour_bcd :
+                          (cv_st == CV_MINS)   ? cv_min_bcd  :
+                          (cv_st == CV_SECS)   ? cv_sec_bcd  :
+                          (cv_st == CV_YEARS)  ? cv_yy_bcd   :
+                          (cv_st == CV_MONTHS) ? cv_mon_bcd  : cv_mday_bcd;
+wire  [7:0] cv_bcd_next = bcd_inc(cv_bcd_in);
 
 always @(posedge clk) begin
 	//------------------------------------------------------------
@@ -325,22 +369,32 @@ always @(posedge clk) begin
 	//------------------------------------------------------------
 	boot_init <= 1'b0;
 	if (boot_init || config_reset) begin
-		// Toggle VERBOSE_POT (bit 3 = 0x08) on top of the ROM's quiet POST default (0x11).
-		if (!force_4b) nvram[14] <= verbose_boot ? 8'h19 : 8'h11;
-		for (i = 18; i < 30; i = i + 1)
-			nvram[i] <= boot_byte(i[4:0], bootdev, cd_unit);
-		ck_run <= 1'b1;
-		ck_k   <= 5'd0;
-		ck_sum <= 20'd0;
+		ck_bootdev    <= bootdev;
+		ck_cdu        <= cd_unit;
+		ck_verbose    <= verbose_boot;
+		ck_run        <= 1'b1;
+		ck_idx        <= 6'd0;
+		ck_sum        <= 20'd0;
+		ck_prev_valid <= 1'b0;
 	end
 	else if (ck_run) begin
-		if (ck_k < 5'd30) begin
-			ck_sum <= ck_sum + {4'd0, nvram[ck_k], nvram[ck_k + 5'd1]};
-			ck_k   <= ck_k + 5'd2;
+		if (ck_prev_valid)
+			ck_sum <= ck_sum + (ck_prev_odd ? {12'd0, ck_acc_byte} : {4'd0, ck_acc_byte, 8'd0});
+		if (ck_idx < 6'd30) begin
+			ck_prev_valid <= 1'b1;
+			ck_prev_ovw   <= ck_is_ovw;
+			ck_prev_odd   <= ck_idx[0];
+			ck_prev_byte  <= ck_ovw_byte;
+			ck_idx        <= ck_idx + 6'd1;
+		end
+		else if (ck_idx == 6'd30) begin
+			ck_prev_valid <= 1'b0;
+			ck_idx        <= 6'd31;
+		end
+		else if (ck_idx == 6'd31) begin
+			ck_idx <= 6'd32;
 		end
 		else begin
-			nvram[30] <= ck_out[15:8];
-			nvram[31] <= ck_out[7:0];
 			ck_run <= 1'b0;
 		end
 	end
@@ -368,36 +422,43 @@ always @(posedge clk) begin
 	if (!rtc_seeded && cv_st == CV_IDLE && (ts_flag != ts_host[32])) begin
 		cv_secs <= ts_host[31:0];
 		cv_days <= 0; cv_wday <= 3'd4;   // 1970-01-01 was a Thursday
-		cv_hour <= 0; cv_min <= 0; cv_year <= 0; cv_mon <= 0;
+		cv_year <= 0;
+		cv_sec_bcd <= 8'h00; cv_min_bcd <= 8'h00; cv_hour_bcd <= 8'h00;
+		cv_mday_bcd <= 8'h01; cv_mon_bcd <= 8'h01; cv_yy_bcd <= 8'h70;
 		cv_st <= CV_DAYS;
 	end
 	case (cv_st)
-		CV_DAYS:   if (cv_secs >= 32'd86400) begin
-				cv_secs <= cv_secs - 32'd86400; cv_days <= cv_days + 1'd1;
+		CV_DAYS:   if (cv_sec_ge) begin
+				cv_secs <= cv_sec_sub[31:0]; cv_days <= cv_days + 1'd1;
 				cv_wday <= (cv_wday == 3'd6) ? 3'd0 : cv_wday + 1'd1;
 			end else cv_st <= CV_HOURS;
-		CV_HOURS:  if (cv_secs >= 32'd3600) begin cv_secs <= cv_secs - 32'd3600; cv_hour <= cv_hour + 1'd1; end
+		CV_HOURS:  if (cv_sec_ge) begin cv_secs <= cv_sec_sub[31:0]; cv_hour_bcd <= cv_bcd_next; end
 		           else cv_st <= CV_MINS;
-		CV_MINS:   if (cv_secs >= 32'd60) begin cv_secs <= cv_secs - 32'd60; cv_min <= cv_min + 1'd1; end
+		CV_MINS:   if (cv_sec_ge) begin cv_secs <= cv_sec_sub[31:0]; cv_min_bcd <= cv_bcd_next; end
+		           else cv_st <= CV_SECS;
+		CV_SECS:   if (cv_sec_ge) begin cv_secs <= cv_sec_sub[31:0]; cv_sec_bcd <= cv_bcd_next; end
 		           else cv_st <= CV_YEARS;
-		CV_YEARS:  if (cv_days >= {7'd0, cv_ylen}) begin cv_days <= cv_days - {7'd0, cv_ylen}; cv_year <= cv_year + 1'd1; end
-		           else cv_st <= CV_MONTHS;
-		CV_MONTHS: if (cv_days >= {11'd0, cv_mlen}) begin cv_days <= cv_days - {11'd0, cv_mlen}; cv_mon <= cv_mon + 1'd1; end
+		CV_YEARS:  if (cv_day_ge) begin
+				cv_days <= cv_day_sub[15:0]; cv_year <= cv_year + 1'd1;
+				cv_yy_bcd <= (cv_yy_bcd == 8'h99) ? 8'h00 : cv_bcd_next;
+			end else cv_st <= CV_MONTHS;
+		CV_MONTHS: if (cv_day_ge) begin cv_days <= cv_day_sub[15:0]; cv_mon_bcd <= cv_bcd_next; end
+		           else cv_st <= CV_MDAY;
+		CV_MDAY:   if (cv_day_ge) begin cv_days <= cv_day_sub[15:0]; cv_mday_bcd <= cv_bcd_next; end
 		           else cv_st <= CV_DONE;
 		CV_DONE: begin
 			rtc_seeded <= 1'b1;
 			cv_st <= CV_IDLE;
-			t_sec   <= to_bcd({1'b0, cv_secs[5:0]});
-			t_min   <= to_bcd({1'b0, cv_min});
-			t_hour  <= to_bcd({2'd0, cv_hour});
-			t_mday  <= to_bcd({2'd0, cv_days[4:0]} + 7'd1);
-			t_month <= to_bcd({3'd0, cv_mon} + 7'd1);
-			t_year  <= to_bcd(cv_yy[6:0]);
+			t_sec   <= cv_sec_bcd;
+			t_min   <= cv_min_bcd;
+			t_hour  <= cv_hour_bcd;
+			t_mday  <= cv_mday_bcd;
+			t_month <= cv_mon_bcd;
+			t_year  <= cv_yy_bcd;
 			t_wday  <= {5'd0, cv_wday} + 8'd1;   // NeXT counts Sunday as 1
 `ifdef VERILATOR
 			$display("[%0t] RTC: seeded from host epoch %0d -> %02x/%02x/%02x %02x:%02x:%02x wday %0d", $time, ts_host[31:0],
-			         to_bcd(cv_yy[6:0]), to_bcd({3'd0, cv_mon} + 7'd1), to_bcd({2'd0, cv_days[4:0]} + 7'd1),
-			         to_bcd({2'd0, cv_hour}), to_bcd({1'b0, cv_min}), to_bcd({1'b0, cv_secs[5:0]}), cv_wday + 1);
+			         cv_yy_bcd, cv_mon_bcd, cv_mday_bcd, cv_hour_bcd, cv_min_bcd, cv_sec_bcd, cv_wday + 1);
 `endif
 		end
 		default: ;
@@ -440,28 +501,25 @@ always @(posedge clk) begin
 				rtc_phase <= next_phase;
 			end
 			else begin
-				if (rtc_is_write) rtc_val <= {rtc_val_cur[6:0], rtc_bit_in};
+				if (rtc_is_write) rtc_val <= rtc_wr_byte;
 				else              rtc_val <= rtc_val_cur;
 
 				// reflect the interface data bit in SCR2 byte 2 readback
 				scr2_2 <= {w_scr2_2[7:3], rtc_bit_out, w_scr2_2[1:0]};
 
 				if (next_phase == 5'd16) begin
-					if (rtc_is_write) begin
-						if (rtc_is_clock) begin
-							case (rtc_addr[6:0])
-								7'h20: t_sec  <= rtc_wr_byte;
-								7'h21: t_min  <= rtc_wr_byte;
-								7'h22: t_hour <= rtc_wr_byte;
-								7'h24: t_mday <= rtc_wr_byte;
-								7'h25: t_month<= rtc_wr_byte;
-								7'h26: t_year <= rtc_wr_byte;
-								7'h31: clkctrl<= rtc_wr_byte;
-								7'h32: intctrl<= rtc_wr_byte;
-								default: ;
-							endcase
-						end
-						else nvram[rtc_addr[4:0]] <= {rtc_val_cur[6:0], rtc_bit_in};
+					if (rtc_is_write && rtc_is_clock) begin
+						case (rtc_addr[6:0])
+							7'h20: t_sec  <= rtc_wr_byte;
+							7'h21: t_min  <= rtc_wr_byte;
+							7'h22: t_hour <= rtc_wr_byte;
+							7'h24: t_mday <= rtc_wr_byte;
+							7'h25: t_month<= rtc_wr_byte;
+							7'h26: t_year <= rtc_wr_byte;
+							7'h31: clkctrl<= rtc_wr_byte;
+							7'h32: intctrl<= rtc_wr_byte;
+							default: ;
+						endcase
 					end
 					// address auto-increment with the wrap rules from
 					// oldrtc_interface_io()

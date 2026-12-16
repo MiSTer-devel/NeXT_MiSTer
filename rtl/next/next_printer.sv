@@ -47,10 +47,10 @@ module next_printer #(parameter CLK_HZ = 50000000)
 
 	// RAM master port (32-bit, level req / level ack), memory -> device
 	output reg        m_req,
-	output reg        m_we,
-	output reg [29:0] m_addr,
-	output reg  [3:0] m_be,
-	output reg [31:0] m_din,
+	output            m_we,
+	output     [29:0] m_addr,
+	output      [3:0] m_be,
+	output     [31:0] m_din,
 	input      [31:0] m_dout,
 	input             m_ack,
 	input             m_err,
@@ -79,6 +79,10 @@ reg [31:0] d_snext, d_slimit, d_sstart, d_sstop;   // saved (plain storage)
 
 assign int_printer     = 1'b0;        // no printer feeds an event back
 assign int_printer_dma = d_csr[3];    // COMPLETE
+assign m_we            = 1'b0;
+assign m_be            = 4'hF;
+assign m_din           = 32'd0;
+assign m_addr          = d_next[31:2];
 
 //----------------------------------------------------------------------------
 // read mux
@@ -128,7 +132,7 @@ always @(posedge clk) begin
 		d_next <= 0; d_limit <= 0; d_start <= 0; d_stop <= 0;
 		d_snext <= 0; d_slimit <= 0; d_sstart <= 0; d_sstop <= 0;
 		est <= E_IDLE;
-		m_req <= 0; m_we <= 0; m_addr <= 0; m_be <= 0; m_din <= 0;
+		m_req <= 0;
 	end
 	else begin
 		//----------------------------------------------------------------
@@ -229,11 +233,8 @@ always @(posedge clk) begin
 					est <= E_IDLE;
 				end
 				else begin
-					m_req  <= 1;
-					m_we   <= 0;
-					m_be   <= 4'hF;
-					m_addr <= d_next[31:2];
-					est <= E_ACK;
+					m_req <= 1;
+					est   <= E_ACK;
 				end
 			end
 

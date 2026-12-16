@@ -92,7 +92,7 @@ localparam [2:0] FM_IDLE = 3'd0, FM_READ_ID = 3'd1, FM_READ = 3'd2,
                  FM_WRITE = 3'd3, FM_ERASE = 3'd4, FM_VERIFY = 3'd5;
 
 // the disk turns one sector every SECTOR_IO_DELAY microseconds
-localparam [20:0] SECTOR_IO_DELAY = 21'd1250;
+localparam [10:0] SECTOR_IO_DELAY = 11'd1250;
 localparam MOINIT_ID_CMP_TRK = 8'h20;
 
 localparam MO_SEC_PER_TRACK = 5'd16;
@@ -175,7 +175,6 @@ reg [15:0] head_pos [0:1];       // current track
 reg  [3:0] ho_pos [0:1];         // high order seek, applied by the next seek
 reg  [1:0] drv_seeking = 0;      // a seeking drive presents no sectors
 reg  [2:0] drv_head [0:1];
-reg [31:0] drv_bytes [0:1];      // image size, for the sector bound
 // The disk's side of the ECC buffer.  A sector is 1296 bytes and the
 // card speaks 512, so a sector is a run of three or four blocks with
 // the wanted window somewhere inside it.
@@ -183,13 +182,13 @@ reg  [10:0] dsk_addr = 0;
 reg   [7:0] dsk_wdata = 0;
 reg         dsk_we = 0;
 reg         dsk_active = 0;
-reg  [31:0] dsk_lba_r = 0;
+reg [19:0] dsk_lba_r = 0;
 reg   [2:0] dsk_blk = 0;
 reg   [2:0] dsk_nblk = 0;
 reg   [8:0] dsk_skip = 0;
 localparam [2:0] D_IDLE = 3'd0, D_RGO = 3'd1, D_RACK = 3'd2,
                  D_WGO = 3'd3, D_WACK = 3'd4, D_NEXT = 3'd5;
-reg   [2:0] dst = D_IDLE;
+(* syn_encoding = "user" *) reg [2:0] dst = D_IDLE;
 reg         dsk_is_wr = 0;       // the run puts a sector back
 reg         dsk_erase = 0;       // ... as 0xFF rather than the buffer
 reg         dsk_owner = 0;       // drive that initiated the current SD run
@@ -207,9 +206,10 @@ reg   [7:0] stage [0:511];
 reg   [7:0] stage_q;
 reg         win_q;
 wire  [8:0] sd_addr9 = sd_buff_addr[8:0];
-wire [11:0] wgidx = {1'd0, dsk_blk, 8'd0, 1'd0} + {3'd0, sd_addr9};
-wire        wgin  = (wgidx >= {3'd0, dsk_skip}) &&
-                    ((wgidx - {3'd0, dsk_skip}) < SECT_DISK);
+wire [11:0] wgidx    = {dsk_blk, sd_addr9};
+wire [12:0] wg_diff  = {1'b0, wgidx} - {4'd0, dsk_skip};
+wire        wgin     = (sd_buff_addr[10:9] == 2'b00) &&
+                       !wg_diff[12] && (wg_diff[11:0] < SECT_DISK);
 always @(posedge clk) begin
 	if (dsk_active && dsk_read_window && sd_buff_wr)
 		stage[sd_addr9] <= sd_buff_dout;
@@ -224,8 +224,8 @@ assign sd_buff_din = hst_act ? ecc_q :
                      win_q ? (dsk_erase ? 8'hFF : ecc_q) : stage_q;
 
 reg  [3:0] sec_offset [0:1];     // sector under the head
-reg [20:0] sec_timer = 0;
-reg  [2:0] fmt_mode = FM_IDLE;
+reg [10:0] sec_timer = 0;
+(* syn_encoding = "user" *) reg [2:0] fmt_mode = FM_IDLE;
 reg  [8:0] sector_counter = 0;   // 0 written to the register means 256
 reg        write_timing = 0;
 reg  [5:0] sector_misses = 0;
@@ -239,14 +239,16 @@ reg        drv_delay_load;
 localparam [20:0] CMD_DELAY = 21'd40;
 localparam [20:0] SPINUP_DELAY = 21'd1600000;   // 1.6 s, as the reference
 
-wire       dnum = csr2[0];       // MOCSR2_DRIVE_SEL
+wire       dnum  = csr2[0];      // MOCSR2_DRIVE_SEL
+wire       d_idx = drv_conn[1] ? dnum : 1'b0;
+wire       b_idx = drv_conn[1] ? drv_busy_dnum : 1'b0;
 // CSR2 is software-visible and may change while a multi-block sector is in
 // flight.  The reference performs that sector operation on the drive selected
 // at entry, so the SD transaction must not migrate to the newly selected unit.
-assign     sd_unit = dsk_active ? dsk_owner : dnum;
+assign     sd_unit = dsk_active ? dsk_owner : d_idx;
 
-wire [15:0] cur_track = head_pos[dnum];
-wire  [2:0] cur_head  = drv_head[dnum];
+wire [15:0] cur_track = head_pos[d_idx];
+wire  [2:0] cur_head  = drv_head[d_idx];
 wire        fmt_head_ok = (fmt_mode == FM_IDLE) || (fmt_mode == FM_READ_ID) ||
                           ((fmt_mode == FM_READ)   && (cur_head == READ_HEAD)) ||
                           ((fmt_mode == FM_WRITE)  && (cur_head == WRITE_HEAD)) ||
@@ -260,10 +262,10 @@ wire        fmt_head_ok = (fmt_mode == FM_IDLE) || (fmt_mode == FM_READ_ID) ||
 reg [15:0] dstat_v [0:1];
 reg [15:0] drv_status [0:1];  // last response word, per drive
 reg        attn_pend = 0;        // this command ends with an attention
-wire [15:0] drv_dstat = dstat_v[dnum] |
-						(drv_ins[dnum] ? 16'h0000 : DS_EMPTY) |
-                        (drv_wp[dnum] ? DS_WP : 16'h0000) |
-                        (drv_spinning[dnum] ? 16'h0000 : DS_STOPPED);
+wire [15:0] drv_dstat = dstat_v[d_idx] |
+						(drv_ins[d_idx] ? 16'h0000 : DS_EMPTY) |
+                        (drv_wp[d_idx] ? DS_WP : 16'h0000) |
+                        (drv_spinning[d_idx] ? 16'h0000 : DS_STOPPED);
 
 // Two guards, as the reference has them.  Anything that moves the
 // head or the spiral needs the disk turning: refusing it is an
@@ -282,8 +284,8 @@ wire cmd_needs_media = (drv_cmd == DRV_SPM) || (drv_cmd == DRV_STM) ||
                        (drv_cmd == DRV_EC);
 
 wire [7:0] intstatus_eff = (intstatus & ~(MOINT_CMD_COMPL | MOINT_ATTN)) |
-                           (drv_compl[dnum] ? MOINT_CMD_COMPL : 8'h00) |
-                           (drv_attn[dnum]  ? MOINT_ATTN      : 8'h00);
+                           ((drv_conn[dnum] && drv_compl[d_idx]) ? MOINT_CMD_COMPL : 8'h00) |
+                           ((drv_conn[dnum] && drv_attn[d_idx])  ? MOINT_ATTN      : 8'h00);
 assign int_disk = |(intstatus_eff & intmask);
 
 //----------------------------------------------------------------------------
@@ -299,32 +301,34 @@ assign int_disk_dma = d_csr[3];
 // register read mux
 //----------------------------------------------------------------------------
 
-`define MO_READ(a) ( \
-	((a) == 5'h00) ? tracknumh : \
-	((a) == 5'h01) ? tracknuml : \
-	((a) == 5'h02) ? {4'd0, sector_num} : \
-	((a) == 5'h03) ? sector_counter[7:0] : \
-	((a) == 5'h04) ? intstatus_eff : \
-	((a) == 5'h05) ? intmask : \
-	((a) == 5'h06) ? csr2 : \
-	((a) == 5'h07) ? csr1 : \
-	((a) == 5'h08) ? csrh : \
-	((a) == 5'h09) ? csrl : \
-	((a) == 5'h0A) ? err_stat : \
-	((a) == 5'h0B) ? ecc_cnt : \
-	((a) == 5'h10) ? flag0 : \
-	((a) == 5'h11) ? flag1 : \
-	((a) == 5'h12) ? flag2 : \
-	((a) == 5'h13) ? flag3 : \
-	((a) == 5'h14) ? flag4 : \
-	((a) == 5'h15) ? flag5 : \
-	((a) == 5'h16) ? flag6 : 8'h00 )
+wire [7:0] mo_rd_even =
+	(addr[4:1] == 4'h0) ? tracknumh :
+	(addr[4:1] == 4'h1) ? {4'd0, sector_num} :
+	(addr[4:1] == 4'h2) ? intstatus_eff :
+	(addr[4:1] == 4'h3) ? csr2 :
+	(addr[4:1] == 4'h4) ? csrh :
+	(addr[4:1] == 4'h5) ? err_stat :
+	(addr[4:1] == 4'h8) ? flag0 :
+	(addr[4:1] == 4'h9) ? flag2 :
+	(addr[4:1] == 4'hA) ? flag4 :
+	(addr[4:1] == 4'hB) ? flag6 : 8'h00;
+
+wire [7:0] mo_rd_odd =
+	(addr[4:1] == 4'h0) ? tracknuml :
+	(addr[4:1] == 4'h1) ? sector_counter[7:0] :
+	(addr[4:1] == 4'h2) ? intmask :
+	(addr[4:1] == 4'h3) ? csr1 :
+	(addr[4:1] == 4'h4) ? csrl :
+	(addr[4:1] == 4'h5) ? ecc_cnt :
+	(addr[4:1] == 4'h8) ? flag1 :
+	(addr[4:1] == 4'h9) ? flag3 :
+	(addr[4:1] == 4'hA) ? flag5 : 8'h00;
 
 wire [31:0] ptr_q = (addr[3:2] == 2'd0) ? d_next :
                     (addr[3:2] == 2'd1) ? d_limit :
                     (addr[3:2] == 2'd2) ? d_start : d_stop;
 
-assign rdata = sel_osp ? {`MO_READ({addr[4:1], 1'b0}), `MO_READ({addr[4:1], 1'b1})} :
+assign rdata = sel_osp ? {mo_rd_even, mo_rd_odd} :
                sel_csr ? (addr[1] ? 16'h0000 : {d_csr, 8'h00}) :
                sel_ptr ? (addr[1] ? ptr_q[15:0] : ptr_q[31:16]) :
                sel_ini ? (addr[1] ? d_next[15:0] : d_next[31:16]) : 16'h0000;
@@ -343,7 +347,7 @@ reg        eccout = 1;
 
 localparam ECC_DONE = 3'd0, ECC_FILL = 3'd1, ECC_ECCING = 3'd2,
            ECC_DRAIN = 3'd3, ECC_RS = 3'd4, ECC_WAIT = 3'd5;
-reg  [2:0] ecc_state;
+(* syn_encoding = "user" *) reg [2:0] ecc_state;
 reg        ecc_is_read;          // current mode: 1 = ECC read (drain)
 reg        ecc_verify;           // disk VERIFY decodes but does not DMA-drain
 reg        ecc_repeat;
@@ -378,7 +382,7 @@ wire fmt_pipeline_busy = (fmt_mode != FM_IDLE) &&
                            !fmt_read_overlap_ready));
 
 localparam M_IDLE = 3'd0, M_REQ = 3'd1, M_WAIT = 3'd2, M_PRE = 3'd3;
-reg  [2:0] mst;
+(* syn_encoding = "user" *) reg [2:0] mst;
 
 // Reed-Solomon codec, served by the HPS through the MO slot's window: the
 // transform bank goes out as one 3-block write of the ECC window LBA and
@@ -391,7 +395,7 @@ wire        rs_active = (ecc_state == ECC_RS);
 localparam [31:0] ECC_BLK = 32'h7E00_0000;
 localparam [2:0] H_IDLE = 3'd0, H_WGO = 3'd1, H_WACK = 3'd2,
                  H_RGO = 3'd3, H_RACK = 3'd4, H_END = 3'd5, H_GAP = 3'd6;
-reg   [2:0] hst = H_IDLE;
+(* syn_encoding = "user" *) reg [2:0] hst = H_IDLE;
 // The exchange owns the card port only while it runs: in BLOCKS mode the
 // codec is asked for while the sector engine is still putting the other
 // bank back, and that transaction keeps its own LBA and data.
@@ -407,7 +411,7 @@ wire        rs_we    = hst_rd_win && sd_buff_wr && (sd_buff_addr < 11'd1296);
 wire        rs_done  = hst_done;
 wire        rs_fail  = hst_fail;
 wire  [7:0] rs_count = hst_count;
-assign sd_lba     = hst_act ? (ECC_BLK | (rs_decoding ? 32'h200 : 32'h100)) : dsk_lba_r;
+assign sd_lba     = hst_act ? (ECC_BLK | (rs_decoding ? 32'h200 : 32'h100)) : {12'd0, dsk_lba_r};
 assign sd_blk_cnt = hst_act ? 6'd2 : 6'd0;
 
 // Each physical bank has one registered read/write port.  This permits the
@@ -420,7 +424,7 @@ reg         mo_we;
 // While a block goes back to the card the buffer must answer in step
 // with the byte being asked for: registering the address as well as
 // the data would put it two cycles behind, and zeroes go out instead.
-wire [10:0] dsk_wr_addr = wgidx[10:0] - {2'd0, dsk_skip};
+wire [10:0] dsk_wr_addr = wg_diff[10:0];
 wire [10:0] dsk_mem_addr = dsk_is_wr ? dsk_wr_addr : dsk_addr;
 wire        mo_bank = (ecc_state == ECC_DRAIN) ? eccout : eccin;
 
@@ -456,9 +460,8 @@ localparam TICK_US = (CLK_HZ / 1000000) > 1 ? (CLK_HZ / 1000000) : 1;
 reg [$clog2(TICK_US+1)-1:0] uscnt;
 wire us_tick = (uscnt == TICK_US-1);
 
-localparam TICK = CLK_HZ / 1000000 * 50;    // 50 us
-reg [$clog2(TICK)-1:0] tickcnt;
-wire tick = (tickcnt == TICK-1);
+reg [5:0] tickcnt;
+wire tick = us_tick && (tickcnt == 6'd49);
 
 integer i;
 
@@ -497,18 +500,25 @@ task automatic dma_bus_exception;
 	end
 endtask
 
+wire  [4:0] fmt_snum_nx  = {1'b0, sector_num} + {1'b0, sector_incr};
+wire [15:0] fmt_track_nx = {tracknumh, tracknuml} + {15'd0, fmt_snum_nx[4]};
+wire        dsk_trk_bad  = (cur_track < MO_TRACK_OFFSET) ||
+                           (cur_track >= (MO_TRACK_OFFSET + MO_TRACK_LIMIT));
+wire [31:0] dsk_lsec     = {12'd0, cur_track - MO_TRACK_OFFSET, sec_offset[d_idx]};
+wire [31:0] dsk_boff     = (dsk_lsec << 10) + (dsk_lsec << 8) + (dsk_lsec << 4);
+wire [11:0] dsk_span     = {3'd0, dsk_boff[8:0]} + (SECT_DISK + 12'd511);
+wire [15:0] seek_target_w= {ho_pos[d_idx], drv_cmd[11:0]};
+wire [16:0] seek_diff_w  = {1'b0, cur_track} - {1'b0, seek_target_w};
+wire [15:0] seek_abs_w   = seek_diff_w[16] ? (16'd0 - seek_diff_w[15:0]) : seek_diff_w[15:0];
+wire [31:0] d_next_inc   = d_next + 32'd1;
+
 // fmt_sector_done(): step the formatter's address and count the
 // sector off; the operation completes when the count runs out
 task automatic fmt_sector_done;
-	reg [15:0] track;
-	reg  [4:0] snum;
 	begin
-		track = {tracknumh, tracknuml};
-		snum  = {1'b0, sector_num} + {1'b0, sector_incr};
-		track = track + {15'd0, snum[4]};
-		sector_num <= snum[3:0];
-		tracknumh  <= track[15:8];
-		tracknuml  <= track[7:0];
+		sector_num <= fmt_snum_nx[3:0];
+		tracknumh  <= fmt_track_nx[15:8];
+		tracknuml  <= fmt_track_nx[7:0];
 		sector_counter <= sector_counter - 1'd1;
 		if (sector_counter == 9'd1) begin
 			fmt_mode <= FM_IDLE;
@@ -520,38 +530,24 @@ endtask
 // Start the run of card blocks holding one 1296 byte sector.  A track
 // outside the disk is a formatter timeout, not an access.
 task automatic dsk_start;
-	input [23:0] sid;
 	input        is_wr;
 	input        is_erase;
-	reg [31:0] lsec;
-	reg [31:0] boff;
-	reg [11:0] span;
 	begin
-		// Explicit defaults keep older synthesis front-ends from inferring
-		// latches for automatic task temporaries on the out-of-range path.
-		lsec = 0;
-		boff = 0;
-		span = 0;
 		if (dsk_abort_wait) begin
 			// The formatter will see the sector again on the next revolution;
 			// do not let a still-asserted ack from an aborted run satisfy it.
 		end
-		else if (sid[23:8] < MO_TRACK_OFFSET ||
-		    sid[23:8] >= (MO_TRACK_OFFSET + MO_TRACK_LIMIT)) begin
+		else if (dsk_trk_bad) begin
 			fmt_mode <= FM_IDLE;
 			osp_int(MOINT_TIMEOUT);
 		end
 		else begin
-			lsec = (({16'd0, sid[23:8]} - {16'd0, MO_TRACK_OFFSET}) << 4)
-			     + {28'd0, sid[3:0]};
-			boff = (lsec << 10) + (lsec << 8) + (lsec << 4);   // 1296 each
-			span = {3'd0, boff[8:0]} + SECT_DISK + 12'd511;
-			dsk_lba_r  <= boff[31:9];
-			dsk_skip   <= boff[8:0];
+			dsk_lba_r  <= dsk_boff[28:9];
+			dsk_skip   <= dsk_boff[8:0];
 			dsk_blk    <= 0;
-			dsk_nblk   <= span[11:9];
+			dsk_nblk   <= dsk_span[11:9];
 			dsk_active <= 1;
-			dsk_owner  <= dnum;
+			dsk_owner  <= d_idx;
 			dsk_bank   <= is_wr ? eccout : eccin;
 			dsk_is_wr  <= is_wr;
 			dsk_erase  <= is_erase;
@@ -643,7 +639,7 @@ always @(posedge clk) begin
 		dst <= D_IDLE; dsk_active <= 0; dsk_we <= 0;
 		dsk_owner <= 0; dsk_abort_wait <= 0; dsk_read_owned <= 0;
 		dsk_is_wr <= 0; dsk_erase <= 0;
-		dsk_lba_r <= 0; dsk_blk <= 0; dsk_nblk <= 0; dsk_skip <= 0;
+		dsk_blk <= 0; dsk_nblk <= 0;
 		rs_start_enc <= 0;
 		rs_start_dec <= 0;
 		hst <= H_IDLE; hst_owned <= 0; hst_done <= 0;
@@ -657,185 +653,158 @@ always @(posedge clk) begin
 		intstatus_merge = intstatus;
 		drv_delay_load = 0;
 		if (dsk_abort_wait && !sd_ack) dsk_abort_wait <= 0;
-		tickcnt <= tick ? 1'd0 : tickcnt + 1'd1;
+		if (us_tick) tickcnt <= (tickcnt == 6'd49) ? 6'd0 : (tickcnt + 6'd1);
 		uscnt <= us_tick ? 1'd0 : uscnt + 1'd1;
 		dsk_we <= 0;
 
 		// place the streamed byte if it falls inside the sector window
 		if (!fmt_reset_bus && dsk_active && !dsk_is_wr &&
-		    dsk_read_window && sd_buff_wr) begin : place
-			reg [11:0] gidx;
-			gidx = {1'd0, dsk_blk, 8'd0, 1'd0} + {3'd0, sd_buff_addr};
-			if (gidx >= {3'd0, dsk_skip} &&
-			    (gidx - {3'd0, dsk_skip}) < SECT_DISK) begin
-				dsk_addr  <= (gidx - {3'd0, dsk_skip});
-				dsk_wdata <= sd_buff_dout;
-				dsk_we    <= 1;
-			end
+		    dsk_read_window && sd_buff_wr && wgin) begin
+			dsk_addr  <= wg_diff[10:0];
+			dsk_wdata <= sd_buff_dout;
+			dsk_we    <= 1;
 		end
 		mo_we <= 0;
 		rs_start_enc <= 0;
 		rs_start_dec <= 0;
 
 		//------------------------------------------------------------
-		// OSP register writes
+		// OSP register writes (explicit even/odd lanes eliminate dead arms)
 		//------------------------------------------------------------
 		if (sel_osp & we) begin : osp_wr
-			reg [4:0] a;
-			reg [7:0] v;
+			reg [7:0] ve, vo;
 			reg [7:0] csr2_now;
 			reg [7:0] csrh_now;
 			reg eccin_now;
 			reg eccout_now;
-			integer k;
-			// IoMem_wput invokes the even byte first, then the odd byte.  Keep
-			// blocking per-access shadows so dependent odd-lane handlers see the
-			// value written earlier in this same bus cycle; architectural storage
-			// remains nonblocking and still updates once on the clock edge.
+			ve = wdata[15:8];
+			vo = wdata[7:0];
 			csr2_now = csr2;
 			csrh_now = csrh;
 			eccin_now = eccin;
 			eccout_now = eccout;
-			for (k = 0; k < 2; k = k + 1) begin
-				if (k == 0 ? be[1] : be[0]) begin
-					a = {addr[4:1], k[0]};
-					v = k[0] ? wdata[7:0] : wdata[15:8];
-					case (a)
-						5'h00: tracknumh <= v;
-						5'h01: tracknuml <= v;
-						5'h02: begin sector_num <= v[3:0]; sector_incr <= v[7:4]; end
-						5'h03: sector_counter <= (v == 0) ? 9'd256 : {1'b0, v};
-						5'h04: begin
-							intstatus_merge = intstatus_merge & ~(v & 8'hFC);
-							mo_gpo <= v[1];
-							if (v[0]) begin
-								drv_enabled[dnum] <= 0;
-								drv_spinning[dnum] <= 0;
-								drv_spiraling[dnum] <= 0;
-								drv_seeking[dnum] <= 0;
-								drv_head[dnum] <= NO_HEAD;
-								head_pos[dnum] <= 0;
-								ho_pos[dnum] <= 0;
-								sec_offset[dnum] <= 0;
-								dstat_v[dnum] <= 0;
-								drv_attn[dnum] <= 0;
-								drv_compl[dnum] <= 0;
-								if (drv_busy && drv_busy_dnum == dnum) drv_busy <= 0;
-							end
-							else if (drv_conn[dnum] && !drv_enabled[dnum]) begin
-								if (drv_busy && drv_busy_dnum != dnum) begin
-									drv_compl[drv_busy_dnum] <= 1;
-									drv_seeking[drv_busy_dnum] <= 0;
-									if (attn_pend) begin
-										drv_attn[drv_busy_dnum] <= 1;
-										drv_spiraling[drv_busy_dnum] <= 0;
-									end
-								end
-								drv_enabled[dnum] <= 1;
-								dstat_v[dnum] <= DS_RESET;
-								drv_compl[dnum] <= 0;
-								drv_busy <= 1;
-								drv_busy_dnum <= dnum;
-								drv_dly <= 21'd500000;
-								drv_delay_load = 1;
-								attn_pend <= 0;
+			if (be[1]) begin
+				case (addr[4:1])
+					4'h0: tracknumh <= ve;
+					4'h1: begin sector_num <= ve[3:0]; sector_incr <= ve[7:4]; end
+					4'h2: begin
+						intstatus_merge = intstatus_merge & ~(ve & 8'hFC);
+						mo_gpo <= ve[1];
+						if (ve[0]) begin
+							if (drv_conn[dnum]) begin
+								drv_enabled[d_idx] <= 0;
+								drv_spinning[d_idx] <= 0;
+								drv_spiraling[d_idx] <= 0;
+								drv_seeking[d_idx] <= 0;
+								drv_head[d_idx] <= NO_HEAD;
+								head_pos[d_idx] <= 0;
+								ho_pos[d_idx] <= 0;
+								sec_offset[d_idx] <= 0;
+								dstat_v[d_idx] <= 0;
+								drv_attn[d_idx] <= 0;
+								drv_compl[d_idx] <= 0;
+								if (drv_busy && b_idx == d_idx) drv_busy <= 0;
 							end
 						end
-						5'h05: intmask <= v;
-						5'h06: begin
-							// Selecting a different drive releases that drive's
-							// pending attention in the reference controller.
-							if (v[0] != dnum && drv_attn[v[0]])
-								drv_attn[v[0]] <= 0;
-							csr2_now = v;
-							csr2 <= v;
-							if (v[2]) begin
-								// osp_formatter_cmd2 handles BUF_TOGGLE before the
-								// dependent odd-byte formatter command in a word write.
-								eccout_now = eccin_now;
-								eccin_now = ~eccin_now;
-								eccout <= eccout_now;
-								eccin <= eccin_now;
+						else if (drv_conn[dnum] && !drv_enabled[d_idx]) begin
+							if (drv_busy && b_idx != d_idx) begin
+								drv_compl[b_idx] <= 1;
+								drv_seeking[b_idx] <= 0;
+								if (attn_pend) begin
+									drv_attn[b_idx] <= 1;
+									drv_spiraling[b_idx] <= 0;
+								end
 							end
-							if (v[3]) begin
-								ecc_size_b[0] <= 0;
-								ecc_size_b[1] <= 0;
-								ecc_limit_b[0] <= SECT_DATA;
-								ecc_limit_b[1] <= SECT_DATA;
+							drv_enabled[d_idx] <= 1;
+							dstat_v[d_idx] <= DS_RESET;
+							drv_compl[d_idx] <= 0;
+							drv_busy <= 1;
+							drv_busy_dnum <= d_idx;
+							drv_dly <= 21'd500000;
+							drv_delay_load = 1;
+							attn_pend <= 0;
+						end
+					end
+					4'h3: begin
+						if (ve[0] != dnum && drv_conn[ve[0]] && drv_attn[drv_conn[1] ? ve[0] : 1'b0])
+							drv_attn[drv_conn[1] ? ve[0] : 1'b0] <= 0;
+						csr2_now = ve;
+						csr2 <= ve;
+						if (ve[2]) begin
+							eccout_now = eccin_now;
+							eccin_now = ~eccin_now;
+							eccout <= eccout_now;
+							eccin <= eccin_now;
+						end
+					end
+					4'h4: begin csrh_now = ve; csrh <= ve; end
+					4'h6: r_init <= ve;
+					4'h7: r_mark <= ve;
+					4'h8: flag0 <= ve;
+					4'h9: flag2 <= ve;
+					4'hA: flag4 <= ve;
+					4'hB: flag6 <= ve;
+					default: ;
+				endcase
+			end
+			if (be[0]) begin
+				case (addr[4:1])
+					4'h0: tracknuml <= vo;
+					4'h1: sector_counter <= (vo == 0) ? 9'd256 : {1'b0, vo};
+					4'h2: intmask <= vo;
+					4'h3: begin
+						csr1 <= vo;
+						if (vo == 8'h00) begin
+							fmt_mode <= FM_IDLE;
+							ecc_state <= ECC_DONE;
+							ecc_verify <= 0;
+							ecc_cnt <= 0;
+							err_stat <= 0;
+						end
+						else begin
+							if (vo & FMT_ECC_READ) begin
+								if (ecc_state == ECC_DONE) begin
+									ecc_is_read <= 1;
+									ecc_verify <= 0;
+									ecc_repeat <= |(csr2_now & MOCSR2_ECC_BLOCKS);
+									ecc_state <= ECC_ECCING;
+								end
+							end
+							if ((vo & FMT_ECC_WRITE) && !(vo & FMT_ECC_READ)) begin
+								if (ecc_state == ECC_DONE) begin
+									ecc_is_read <= 0;
+									ecc_verify <= 0;
+									ecc_repeat <= |(csr2_now & MOCSR2_ECC_BLOCKS);
+									ecc_size_b[eccin_now] <= 0;
+									ecc_limit_b[eccin_now] <= SECT_DATA;
+									ecc_state <= ECC_FILL;
+								end
+							end
+							if (vo & FMT_RD_STAT) begin
+								csrh <= drv_conn[csr2_now[0]] ? drv_status[drv_conn[1] ? csr2_now[0] : 1'b0][15:8] : 8'h00;
+								csrl <= drv_conn[csr2_now[0]] ? drv_status[drv_conn[1] ? csr2_now[0] : 1'b0][7:0]  : 8'h00;
+							end
+							if (vo & FMT_ID_READ) fmt_mode <= FM_READ_ID;
+							if (vo & FMT_VERIFY)  fmt_mode <= FM_VERIFY;
+							if (vo & FMT_ERASE)   fmt_mode <= FM_ERASE;
+							if (vo & FMT_READ)    fmt_mode <= FM_READ;
+							if (vo & FMT_WRITE) begin
+								write_timing <= 0;
+								fmt_mode <= FM_WRITE;
 							end
 						end
-						5'h07: begin
-							// mo_formatter_cmd()
-							csr1 <= v;
-							if (v == 8'h00) begin
-								fmt_mode <= FM_IDLE;
-								ecc_state <= ECC_DONE;
-								ecc_verify <= 0;
-								ecc_cnt <= 0;
-								err_stat <= 0;
-							end
-							else begin
-								if (v & FMT_ECC_READ) begin
-									if (ecc_state == ECC_DONE) begin
-										ecc_is_read <= 1;
-										ecc_verify <= 0;
-										ecc_repeat <= |(csr2_now & MOCSR2_ECC_BLOCKS);
-										ecc_state <= ECC_ECCING;
-									end
-								end
-								// READ is dispatched first in mo.c.  If both bits are set,
-								// it takes the idle engine and WRITE observes it busy.
-								if ((v & FMT_ECC_WRITE) && !(v & FMT_ECC_READ)) begin
-									if (ecc_state == ECC_DONE) begin
-										ecc_is_read <= 0;
-										ecc_verify <= 0;
-										ecc_repeat <= |(csr2_now & MOCSR2_ECC_BLOCKS);
-										ecc_size_b[eccin_now] <= 0;
-										ecc_limit_b[eccin_now] <= SECT_DATA;
-										ecc_state <= ECC_FILL;
-									end
-								end
-								if (v & FMT_RD_STAT) begin
-									csrh <= drv_status[csr2_now[0]][15:8];
-									csrl <= drv_status[csr2_now[0]][7:0];
-								end
-								if (v & FMT_ID_READ) fmt_mode <= FM_READ_ID;
-								if (v & FMT_VERIFY) begin
-									fmt_mode <= FM_VERIFY;
-								end
-								if (v & FMT_ERASE) begin
-									fmt_mode <= FM_ERASE;
-								end
-								if (v & FMT_READ) begin
-									fmt_mode <= FM_READ;
-								end
-								if (v & FMT_WRITE) begin
-									write_timing <= 0;
-									fmt_mode <= FM_WRITE;
-								end
-							end
-						end
-						5'h08: begin csrh_now = v; csrh <= v; end
-						5'h09: begin
-							// MO_CSR_L_Write: the low byte completes the
-							// command word and runs it
-							csrl <= v;
-							drv_cmd <= {csrh_now, v};
-							drv_cmd_pend <= 1;
-						end
-						5'h0C: r_init <= v;
-						5'h0D: r_format <= v;
-						5'h0E: r_mark <= v;
-						5'h10: flag0 <= v;
-						5'h11: flag1 <= v;
-						5'h12: flag2 <= v;
-						5'h13: flag3 <= v;
-						5'h14: flag4 <= v;
-						5'h15: flag5 <= v;
-						5'h16: flag6 <= v;
-						default: ;
-					endcase
-				end
+					end
+					4'h4: begin
+						csrl <= vo;
+						drv_cmd <= {csrh_now, vo};
+						drv_cmd_pend <= 1;
+					end
+					4'h6: r_format <= vo;
+					4'h8: flag1 <= vo;
+					4'h9: flag3 <= vo;
+					4'hA: flag5 <= vo;
+					default: ;
+				endcase
 			end
 		end
 
@@ -844,9 +813,8 @@ always @(posedge clk) begin
 		// gets the OSP's attention
 		//------------------------------------------------------------
 		if (img_mounted[0]) begin
-			drv_ins[0]   <= (img_size != 0);
-			drv_wp[0]    <= img_readonly;
-			drv_bytes[0] <= img_size[31:0];
+			drv_ins[0]       <= (img_size != 0);
+			drv_wp[0]        <= img_readonly;
 			drv_spinning[0]  <= 0;
 			drv_spiraling[0] <= 0;
 			if (img_size != 0) begin
@@ -855,10 +823,9 @@ always @(posedge clk) begin
 				drv_seeking[0] <= 0;
 			end
 		end
-		if (img_mounted[1]) begin
-			drv_ins[1]   <= (img_size != 0);
-			drv_wp[1]    <= img_readonly;
-			drv_bytes[1] <= img_size[31:0];
+		if (drv_conn[1] && img_mounted[1]) begin
+			drv_ins[1]       <= (img_size != 0);
+			drv_wp[1]        <= img_readonly;
 			drv_spinning[1]  <= 0;
 			drv_spiraling[1] <= 0;
 			if (img_size != 0) begin
@@ -874,138 +841,132 @@ always @(posedge clk) begin
 		// slot is empty
 		//------------------------------------------------------------
 		if (drv_cmd_pend) begin : run_drive_command
-			reg [15:0] seek_target;
-			reg [16:0] seek_dist;
 			reg        jump_protected;
 			jump_protected = 0;
 			drv_cmd_pend <= 0;
-			if (drv_conn[dnum] && !drv_compl[dnum]) begin
-				dstat_v[dnum] <= dstat_v[dnum] | DS_BUSY;
-				drv_compl[dnum] <= 1;
-				drv_attn[dnum] <= 1;
-				drv_spiraling[dnum] <= 0;
-				drv_seeking[dnum] <= 0;
-				if (drv_busy && drv_busy_dnum == dnum) drv_busy <= 0;
+			if (drv_conn[dnum] && !drv_compl[d_idx]) begin
+				dstat_v[d_idx] <= dstat_v[d_idx] | DS_BUSY;
+				drv_compl[d_idx] <= 1;
+				drv_attn[d_idx] <= 1;
+				drv_spiraling[d_idx] <= 0;
+				drv_seeking[d_idx] <= 0;
+				if (drv_busy && b_idx == d_idx) drv_busy <= 0;
 			end
 			else if (drv_conn[dnum]) begin
-				if (drv_busy && drv_busy_dnum != dnum) begin
-					drv_compl[drv_busy_dnum] <= 1;
-					drv_seeking[drv_busy_dnum] <= 0;
+				if (drv_busy && b_idx != d_idx) begin
+					drv_compl[b_idx] <= 1;
+					drv_seeking[b_idx] <= 0;
 					if (attn_pend) begin
-						drv_attn[drv_busy_dnum] <= 1;
-						drv_spiraling[drv_busy_dnum] <= 0;
+						drv_attn[b_idx] <= 1;
+						drv_spiraling[b_idx] <= 0;
 					end
 				end
-				drv_compl[dnum] <= 0;
+				drv_compl[d_idx] <= 0;
 				drv_dly  <= CMD_DELAY;
 				drv_busy <= 1;
-				drv_busy_dnum <= dnum;
+				drv_busy_dnum <= d_idx;
 				drv_delay_load = 1;
 				attn_pend <= 0;
 			end
-			if (drv_conn[dnum] && drv_compl[dnum] && cmd_needs_media && !drv_ins[dnum]) begin
+			if (drv_conn[dnum] && drv_compl[d_idx] && cmd_needs_media && !drv_ins[d_idx]) begin
 				attn_pend <= 1;
 			end
-			else if (drv_conn[dnum] && drv_compl[dnum] && cmd_needs_spin &&
-			         !drv_spinning[dnum]) begin
+			else if (drv_conn[dnum] && drv_compl[d_idx] && cmd_needs_spin &&
+			         !drv_spinning[d_idx]) begin
 				// mo_unimplemented_cmd(): the head cannot be moved
 				// against a disk that is not turning
-				dstat_v[dnum] <= dstat_v[dnum] | DS_CMD;
+				dstat_v[d_idx] <= dstat_v[d_idx] | DS_CMD;
 				attn_pend <= 1;
 			end
-			else if (drv_conn[dnum] && drv_compl[dnum]) begin
+			else if (drv_conn[dnum] && drv_compl[d_idx]) begin
 				casez (drv_cmd)
 				16'b1010_0000_0000_????: begin       // high order seek
 					if (drv_cmd[3:0] > 4'd4) begin
-						dstat_v[dnum] <= dstat_v[dnum] | DS_CMD;
+						dstat_v[d_idx] <= dstat_v[d_idx] | DS_CMD;
 						attn_pend <= 1;
 					end
-					else ho_pos[dnum] <= drv_cmd[3:0];
+					else ho_pos[d_idx] <= drv_cmd[3:0];
 				end
 				16'b0101_0001_????_????: begin      // relative jump
-					jump_protected = drv_wp[dnum] &&
+					jump_protected = drv_wp[d_idx] &&
 					                 ((drv_cmd[6:4] == 3'd3) ||
 					                  (drv_cmd[6:4] == 3'd4));
 					case (drv_cmd[6:4])
-					3'd1: drv_head[dnum] <= READ_HEAD;
-					3'd2: drv_head[dnum] <= VERIFY_HEAD;
+					3'd1: drv_head[d_idx] <= READ_HEAD;
+					3'd2: drv_head[d_idx] <= VERIFY_HEAD;
 					3'd3: begin
-						if (drv_wp[dnum]) begin drv_head[dnum] <= NO_HEAD; attn_pend <= 1; end
-						else drv_head[dnum] <= WRITE_HEAD;
+						if (drv_wp[d_idx]) begin drv_head[d_idx] <= NO_HEAD; attn_pend <= 1; end
+						else drv_head[d_idx] <= WRITE_HEAD;
 					end
 					3'd4: begin
-						if (drv_wp[dnum]) begin drv_head[dnum] <= NO_HEAD; attn_pend <= 1; end
-						else drv_head[dnum] <= ERASE_HEAD;
+						if (drv_wp[d_idx]) begin drv_head[d_idx] <= NO_HEAD; attn_pend <= 1; end
+						else drv_head[d_idx] <= ERASE_HEAD;
 					end
-					default: drv_head[dnum] <= NO_HEAD;
+					default: drv_head[d_idx] <= NO_HEAD;
 					endcase
-					head_pos[dnum] <= cur_track +
-					                  {{12{drv_cmd[3]}}, drv_cmd[3:0]};
-					sec_offset[dnum] <= 0;
-					drv_seeking[dnum] <= 1;
+					head_pos[d_idx] <= cur_track +
+					                   {{12{drv_cmd[3]}}, drv_cmd[3:0]};
+					sec_offset[d_idx] <= 0;
+					drv_seeking[d_idx] <= 1;
 					drv_dly <= jump_protected ? CMD_DELAY : 21'd1600;
 				end
 				16'b0000_????_????_????: begin      // seek
-					seek_target = {ho_pos[dnum], drv_cmd[11:0]};
-					seek_dist = (head_pos[dnum] > seek_target) ?
-					            head_pos[dnum] - seek_target : seek_target - head_pos[dnum];
-					head_pos[dnum] <= seek_target;
-					drv_seeking[dnum] <= 1;
-					drv_dly <= (seek_dist > 17'd95000) ? 21'd100000 :
-					           {4'd0, seek_dist} + 21'd5000;
+					head_pos[d_idx] <= seek_target_w;
+					drv_seeking[d_idx] <= 1;
+					drv_dly <= {5'd0, seek_abs_w} + 21'd5000;
 				end
 				default: begin
 					case (drv_cmd)
 					DRV_REC: begin
-						head_pos[dnum] <= 0;
-						sec_offset[dnum] <= 0;
-						drv_spiraling[dnum] <= 0;
-						drv_seeking[dnum] <= 1;
+						head_pos[d_idx] <= 0;
+						sec_offset[d_idx] <= 0;
+						drv_spiraling[d_idx] <= 0;
+						drv_seeking[d_idx] <= 1;
 					end
 					DRV_RDS: begin
-						drv_status[dnum] <= drv_dstat;
+						drv_status[d_idx] <= drv_dstat;
 					end
 					DRV_RCA: begin
-						drv_status[dnum] <= cur_track;
+						drv_status[d_idx] <= cur_track;
 					end
-					DRV_RES: drv_status[dnum] <= 16'h0000;
-					DRV_RHS: drv_status[dnum] <= 16'h0000;
-					DRV_RGC: drv_status[dnum] <= 16'h0000;
+					DRV_RES: drv_status[d_idx] <= 16'h0000;
+					DRV_RHS: drv_status[d_idx] <= 16'h0000;
+					DRV_RGC: drv_status[d_idx] <= 16'h0000;
 					DRV_RVI: begin
-						drv_status[dnum] <= VI_VERSION;
+						drv_status[d_idx] <= VI_VERSION;
 					end
-					DRV_SRH: drv_head[dnum] <= READ_HEAD;
-					DRV_SVH: drv_head[dnum] <= VERIFY_HEAD;
+					DRV_SRH: drv_head[d_idx] <= READ_HEAD;
+					DRV_SVH: drv_head[d_idx] <= VERIFY_HEAD;
 					DRV_SWH: begin
-						if (drv_wp[dnum]) begin drv_head[dnum] <= NO_HEAD; attn_pend <= 1; end
-						else drv_head[dnum] <= WRITE_HEAD;
+						if (drv_wp[d_idx]) begin drv_head[d_idx] <= NO_HEAD; attn_pend <= 1; end
+						else drv_head[d_idx] <= WRITE_HEAD;
 					end
 					DRV_SEH: begin
-						if (drv_wp[dnum]) begin drv_head[dnum] <= NO_HEAD; attn_pend <= 1; end
-						else drv_head[dnum] <= ERASE_HEAD;
+						if (drv_wp[d_idx]) begin drv_head[d_idx] <= NO_HEAD; attn_pend <= 1; end
+						else drv_head[d_idx] <= ERASE_HEAD;
 					end
-					DRV_SFH: drv_head[dnum] <= RF_HEAD;
+					DRV_SFH: drv_head[d_idx] <= RF_HEAD;
 					DRV_RID: begin      // reset attention and status
-						drv_attn[dnum] <= 0;
-						dstat_v[dnum]  <= 0;
+						drv_attn[d_idx] <= 0;
+						dstat_v[d_idx]  <= 0;
 					end
-					DRV_SPM: begin drv_spinning[dnum] <= 0; drv_spiraling[dnum] <= 0; end
+					DRV_SPM: begin drv_spinning[d_idx] <= 0; drv_spiraling[d_idx] <= 0; end
 					DRV_STM: begin
 						// spinning a cartridge up takes real time,
 						// and the driver waits for the completion
-						drv_spinning[dnum] <= 1;
+						drv_spinning[d_idx] <= 1;
 						drv_dly <= SPINUP_DELAY;
 					end
-					DRV_SOO: drv_spiraling[dnum] <= 1;
-					DRV_SOF: drv_spiraling[dnum] <= 0;
-					DRV_EC:  begin
-						drv_ins[dnum] <= 0;
-						drv_spinning[dnum] <= 0;
-						drv_spiraling[dnum] <= 0;
+					DRV_SOO: drv_spiraling[d_idx] <= 1;
+					DRV_SOF: drv_spiraling[d_idx] <= 0;
+					DRV_EC: begin       // eject
+						drv_ins[d_idx] <= 0;
+						drv_spinning[d_idx] <= 0;
+						drv_spiraling[d_idx] <= 0;
 					end
 					DRV_RSD: ;          // request self-diagnostic: successful no-op
 					DRV_LC, DRV_ULC: ;
-					default: begin dstat_v[dnum] <= dstat_v[dnum] | DS_CMD; attn_pend <= 1; end
+					default: begin dstat_v[d_idx] <= dstat_v[d_idx] | DS_CMD; attn_pend <= 1; end
 					endcase
 				end
 				endcase
@@ -1022,11 +983,11 @@ always @(posedge clk) begin
 		if (drv_busy && us_tick && !drv_cmd_pend && !drv_delay_load) begin
 			if (drv_dly == 0) begin
 				drv_busy <= 0;
-				drv_compl[drv_busy_dnum] <= 1;
-				drv_seeking[drv_busy_dnum] <= 0;
+				drv_compl[b_idx] <= 1;
+				drv_seeking[b_idx] <= 0;
 				if (attn_pend) begin
-					drv_attn[drv_busy_dnum] <= 1;
-					drv_spiraling[drv_busy_dnum] <= 0;
+					drv_attn[b_idx] <= 1;
+					drv_spiraling[b_idx] <= 0;
 					attn_pend <= 0;
 				end
 			end
@@ -1077,7 +1038,7 @@ always @(posedge clk) begin
 			reg [23:0] fmt_id;
 			reg        match;
 			sec_tick <= 0;
-			sector_id = {cur_track, 4'd0, sec_offset[dnum]};
+			sector_id = {cur_track, 4'd0, sec_offset[d_idx]};
 			fmt_id    = {tracknumh, tracknuml, 4'd0, sector_num};
 			match = (r_init & MOINIT_ID_CMP_TRK)
 			      ? (sector_id[23:8] == fmt_id[23:8])
@@ -1102,7 +1063,9 @@ always @(posedge clk) begin
 			    (dst == D_IDLE) && !hst_act &&
 			    ((ecc_state == ECC_DONE) ||
 			     ((fmt_mode == FM_WRITE) && ecc_valid) ||
-			     fmt_read_overlap_ready)) begin
+			     fmt_read_overlap_ready)) begin : fmt_disp
+				reg do_dsk, req_wr, req_er;
+				do_dsk = 0; req_wr = 0; req_er = 0;
 				case (fmt_mode)
 				FM_READ_ID: begin
 					tracknumh  <= sector_id[23:16];
@@ -1112,32 +1075,19 @@ always @(posedge clk) begin
 				end
 				FM_READ: begin
 					if (cur_head != READ_HEAD) fmt_mode <= FM_IDLE;
-					else if (match) begin
-						// fetch the sector into the buffer; the drain to
-						// memory follows when the run completes
-						dsk_start(sector_id, 1'b0, 1'b0);
-					end
+					else if (match) do_dsk = 1;
 				end
 				FM_WRITE: begin
 					if (cur_head != WRITE_HEAD) fmt_mode <= FM_IDLE;
-					// The first sector under the head only fills the
-					// buffer - there is nothing to put back yet.  A
-					// write to a protected cartridge is refused.
 					else if (match && write_timing && ecc_valid) begin
-						if (drv_wp[dnum]) begin
+						if (drv_wp[d_idx]) begin
 							fmt_mode <= FM_IDLE;
 							osp_int(MOINT_TIMEOUT);
 						end
-						else dsk_start(sector_id, 1'b1, 1'b0);
+						else begin do_dsk = 1; req_wr = 1; end
 					end
 					else if (!write_timing && !ecc_valid &&
 					         d_csr[0] && d_next < d_limit) begin
-						// the reference's note that the first sector
-						// must miss is about pre-filling the buffer:
-						// fill it once here, and again after each
-						// sector is committed.  Re-arming it on every
-						// miss instead drains the channel dry and
-						// stalls before a matching sector ever comes.
 						ecc_size_b[eccin]  <= 0;
 						ecc_limit_b[eccin] <= SECT_DATA;
 						ecc_is_read <= 0;
@@ -1150,19 +1100,20 @@ always @(posedge clk) begin
 				FM_ERASE: begin
 					if (cur_head != ERASE_HEAD) fmt_mode <= FM_IDLE;
 					else if (match) begin
-						if (drv_wp[dnum]) begin
+						if (drv_wp[d_idx]) begin
 							fmt_mode <= FM_IDLE;
 							osp_int(MOINT_TIMEOUT);
 						end
-						else dsk_start(sector_id, 1'b1, 1'b1);
+						else begin do_dsk = 1; req_wr = 1; req_er = 1; end
 					end
 				end
 				FM_VERIFY: begin
 					if (cur_head != VERIFY_HEAD) fmt_mode <= FM_IDLE;
-					else if (match) dsk_start(sector_id, 1'b0, 1'b0);
+					else if (match) do_dsk = 1;
 				end
 				default: ;
 				endcase
+				if (do_dsk) dsk_start(req_wr, req_er);
 			end
 
 			// keep spiraling regardless of what the formatter wanted
@@ -1174,7 +1125,7 @@ always @(posedge clk) begin
 				end
 				else sec_offset[0] <= sec_offset[0] + 1'd1;
 			end
-			if (drv_spiraling[1] && !drv_seeking[1] &&
+			if (drv_conn[1] && drv_spiraling[1] && !drv_seeking[1] &&
 			    !(dnum == 1'b1 && fmt_pipeline_busy)) begin
 				if (sec_offset[1] == MO_SEC_PER_TRACK[3:0] - 1'd1) begin
 					sec_offset[1] <= 0;
@@ -1300,31 +1251,27 @@ always @(posedge clk) begin
 		//------------------------------------------------------------
 		// ECC engine
 		//------------------------------------------------------------
-		if (!fmt_reset_bus) begin
+		if (!fmt_reset_bus) begin : ecc_eng
+		reg do_dma_done, do_dma_exc;
+		do_dma_done = 0; do_dma_exc = 0;
 		case (ecc_state)
 		ECC_FILL: begin
 			// dma_mo_read_memory: memory to the current input bank.
 			ecc_limit_b[eccin] <= ((csr2 & MOCSR2_ECC_MODE) != 0) ?
 			                         SECT_DISK : SECT_DATA;
 			if (ecc_size_b[eccin] >= ecc_limit_b[eccin]) begin
-				dma_done_disk;
+				do_dma_done = 1;
 				ecc_state <= ECC_ECCING;
 				mst <= M_IDLE;
 				m_req <= 0;
 			end
 			else if (d_csr[0] && d_next == d_limit) begin
-				// dma_interrupt() runs after every service, not only after the
-				// whole ECC buffer.  This reloads START/STOP under SUPDATE.
-				dma_done_disk;
+				do_dma_done = 1;
 				mst <= M_IDLE;
 				m_req <= 0;
 			end
 			else if (d_csr[0] && d_next < d_limit) begin
 				case (mst)
-				// The 50 us step paces the standalone ECC commands.  A
-				// sector driven by the drive cannot afford it: at a byte
-				// per step a sector takes forty sector times, and the
-				// head is tracks away before it could be committed.
 				M_IDLE: if (tick || fmt_mode != FM_IDLE) mst <= M_REQ;
 				M_REQ: begin
 					m_req <= 1;
@@ -1334,7 +1281,7 @@ always @(posedge clk) begin
 					mst <= M_WAIT;
 				end
 				M_WAIT: if (m_err) begin
-					dma_bus_exception;
+					do_dma_exc = 1;
 				end
 				else if (m_ack) begin
 					m_req <= 0;
@@ -1345,7 +1292,7 @@ always @(posedge clk) begin
 						(d_next[1:0] == 2'd2) ? m_dout[15:8] : m_dout[7:0];
 					mo_we <= 1;
 					ecc_size_b[eccin] <= ecc_size_b[eccin] + 12'd1;
-					d_next <= d_next + 32'd1;
+					d_next <= d_next_inc;
 					mst <= M_REQ;
 				end
 				default: mst <= M_IDLE;
@@ -1508,13 +1455,13 @@ always @(posedge clk) begin
 		ECC_DRAIN: begin
 			// dma_mo_write_memory: consume the current output bank.
 			if (ecc_size_b[eccout] == 0) begin
-				dma_done_disk;
+				do_dma_done = 1;
 				ecc_sequence_done(eccin);
 				mst <= M_IDLE;
 				m_req <= 0;
 			end
 			else if (d_csr[0] && d_next == d_limit) begin
-				dma_done_disk;
+				do_dma_done = 1;
 				mst <= M_IDLE;
 				m_req <= 0;
 			end
@@ -1534,12 +1481,12 @@ always @(posedge clk) begin
 					mst <= M_WAIT;
 				end
 				M_WAIT: if (m_err) begin
-					dma_bus_exception;
+					do_dma_exc = 1;
 				end
 				else if (m_ack) begin
 					m_req <= 0;
 					ecc_size_b[eccout] <= ecc_size_b[eccout] - 12'd1;
-					d_next <= d_next + 32'd1;
+					d_next <= d_next_inc;
 					mo_addr <= drain_pos[10:0] + 11'd1;
 					mst <= M_PRE;
 				end
@@ -1580,6 +1527,8 @@ always @(posedge clk) begin
 
 		default: ;  // ECC_DONE: idle
 		endcase
+		if (do_dma_done) dma_done_disk;
+		if (do_dma_exc)  dma_bus_exception;
 		end
 
 		// Formatter reset has final ownership of every formatter/ECC transfer

@@ -877,8 +877,9 @@ wire io_enet  = sel_io && !io_off[16] && (
                 (io_off[15:4]  == 12'h600)  ||                  // 0x6000-0x600f MB8795
                 (io_off[15:2]  == 14'h044)  ||                  // 0x0110 EN_TX CSR
                 (io_off[15:2]  == 14'h054)  ||                  // 0x0150 EN_RX CSR
-                (io_off[15:5]  == 11'h208)  ||                  // 0x4100-0x411f
-                (io_off[15:5]  == 11'h20A)  ||                  // 0x4140-0x415f
+                (io_off[15:4]  == 12'h411)  ||                  // 0x4110-0x411f EN_TX active
+                (io_off[15:2]  == 14'h1051) ||                  // 0x4144-0x4147 EN_RX saved limit
+                (io_off[15:4]  == 12'h415)  ||                  // 0x4150-0x415f EN_RX active
                 (io_off[15:2]  == 14'h10C4) ||                  // 0x4310
                 (io_off[15:2]  == 14'h10D4));                   // 0x4350
 wire io_mo_osp = sel_io && (io_off[16:5] == 12'h900);           // 0x12000-0x1201f
@@ -888,20 +889,18 @@ wire io_mo_ini = sel_io && (io_off[16:2] == 15'h1094);          // 0x04250-0x042
 wire io_mo     = io_mo_osp | io_mo_csr | io_mo_ptr | io_mo_ini;
 wire io_kms    = sel_io && (io_off[16:4] == 13'hE00);           // 0x0e000-0x0e00f
 wire io_sn_csr = sel_io && (io_off[16:2] == 15'h0010);          // 0x00040-0x00043
-wire io_sn_sptr= sel_io && (io_off[16:4] == 13'h403);           // 0x04030-0x0403f
 wire io_sn_ptr = sel_io && (io_off[16:4] == 13'h404);           // 0x04040-0x0404f
 wire io_sn_ini = sel_io && (io_off[16:2] == 15'h1090);          // 0x04240-0x04243
-wire io_snd    = io_kms | io_sn_csr | io_sn_sptr | io_sn_ptr | io_sn_ini;
+wire io_snd    = io_kms | io_sn_csr | io_sn_ptr | io_sn_ini;
 wire io_si_csr = sel_io && (io_off[16:2] == 15'h0020);          // 0x00080-0x00083
 wire io_si_sptr= sel_io && (io_off[16:4] == 13'h407);           // 0x04070-0x0407f
 wire io_si_ptr = sel_io && (io_off[16:4] == 13'h408);           // 0x04080-0x0408f
 wire io_si_ini = sel_io && (io_off[16:2] == 15'h10a0);          // 0x04280-0x04283
 wire io_sndin  = io_si_csr | io_si_sptr | io_si_ptr | io_si_ini;
 wire io_sc_csr = sel_io && (io_off[16:2] == 15'h0004);          // 0x00010-0x00013
-wire io_sc_sptr= sel_io && (io_off[16:4] == 13'h400);           // 0x04000-0x0400f
 wire io_sc_ptr = sel_io && (io_off[16:4] == 13'h401);           // 0x04010-0x0401f
 wire io_sc_ini = sel_io && (io_off[16:2] == 15'h1084);          // 0x04210-0x04213
-wire io_scsi   = io_sc_csr | io_sc_sptr | io_sc_ptr | io_sc_ini;
+wire io_scsi   = io_sc_csr | io_sc_ptr | io_sc_ini;
 wire io_lp     = sel_io && (io_off[16:4] == 13'hF00);           // 0x0f000-0x0f00f LP CSR
 wire io_pr_csr = sel_io && (io_off[16:2] == 15'h0024);          // 0x00090-0x00093
 wire io_pr_ptr = sel_io && (io_off[16:4] == 13'h409);           // 0x04090-0x0409f
@@ -1144,7 +1143,7 @@ next_kms_snd #(.CLK_HZ(CLK_HZ), .CLK_REAL_HZ(CLK_REAL_HZ)) kms_snd
 	.swap_cmd_alt(swap_cmd_alt),
 	.sel_kms(io_kms),
 	.sel_csr(io_sn_csr),
-	.sel_sptr(io_sn_sptr),
+	.sel_sptr(1'b0),
 	.sel_ptr(io_sn_ptr),
 	.sel_ini(io_sn_ini),
 	.addr(io_off[3:0]),
@@ -1286,7 +1285,7 @@ next_scsi #(.CLK_HZ(CLK_HZ), .CD_UNITS(6'b001000)) scsi   // target 3 is the CD-
 	.reset(dev_reset),
 	.sel_esp(io_esp),
 	.sel_csr(io_sc_csr),
-	.sel_sptr(io_sc_sptr),
+	.sel_sptr(1'b0),
 	.sel_ptr(io_sc_ptr),
 	.sel_ini(io_sc_ini),
 	.addr(io_off[5:0]),

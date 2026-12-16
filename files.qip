@@ -51,8 +51,19 @@ if {[info exists ::env(NEXT_EXCEPTION_DIAG)]
 if {[info exists ::env(NEXT_FIT_QUADRA)] && $::env(NEXT_FIT_QUADRA) eq "1"} {
 	set_global_assignment -name OPTIMIZATION_MODE BALANCED
 	set_global_assignment -name OPTIMIZATION_TECHNIQUE BALANCED
+	set_global_assignment -name PHYSICAL_SYNTHESIS_COMBO_LOGIC OFF
 	set_global_assignment -name PHYSICAL_SYNTHESIS_REGISTER_DUPLICATION OFF
+	set_global_assignment -name PHYSICAL_SYNTHESIS_REGISTER_RETIMING ON
+	set_instance_assignment -name PHYSICAL_SYNTHESIS_REGISTER_RETIMING OFF -to "emu:emu"
 	set_global_assignment -name FITTER_AGGRESSIVE_ROUTABILITY_OPTIMIZATION ALWAYS
+	set_global_assignment -name ALM_REGISTER_PACKING_EFFORT HIGH
+	# NeXT's 1120x832 @ 68.4 Hz (61.3 kHz line rate) cannot drive 15 kHz Y/C
+	# composite, and VGA_SL is tied to 0 in NeXT.sv (keep ALSA enabled for
+	# Linux midilink / FluidSynth MIDI audio).
+	set_global_assignment -name VERILOG_MACRO "MISTER_DISABLE_ADAPTIVE=1"
+	set_global_assignment -name VERILOG_MACRO "MISTER_DISABLE_YC=1"
+	set_global_assignment -name VERILOG_MACRO "MISTER_DISABLE_SHADOWMASK=1"
+	set_global_assignment -name VERILOG_MACRO "MISTER_DISABLE_VGA_OSD=1"
 	# NEXT_SEED=<n> walks the fitter seed: at 94% ALMs a netlist change can
 	# fail to route on one seed and close on the next (MacQuadra800 keeps a
 	# log of the same in its qsf).
