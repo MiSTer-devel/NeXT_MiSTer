@@ -123,7 +123,7 @@ wire [31:0] osd_lba;
 wire        osd_rd, osd_wr;
 wire  [7:0] osd_buff_din;
 wire        osd_ack       = sd_ack_v[5];
-wire  [5:0] img_mounted   = {2'b00, img_mounted_v[3:0]};
+wire  [5:0] img_mounted   = {2'b00, img_mounted_v[3], 1'b0, img_mounted_v[1:0]};
 wire  [1:0] fimg_mounted  = {1'b0, img_mounted_v[4]};
 wire  [2:0] sd_unit;
 wire        fsd_unit;

@@ -28,7 +28,7 @@ ROM=../reference/previous/src/Rev_2.5_v66.BIN
 WORK=build
 mkdir -p "$WORK"
 
-VFLAGS="--binary --timing -j 4 -O3 -Wno-fatal"
+VFLAGS="--binary --timing -j 4 -O3 -Wno-fatal -Wno-USEBEFOREDECL"
 DIAG_FLAGS=""
 if [ "${EXCEPTION_DIAG:-0}" = 1 ]; then
 	DIAG_FLAGS="-DNEXT_EXCEPTION_DIAG=1"
@@ -57,10 +57,13 @@ python3 rom2hex.py "$ROM" "$WORK/rom.hex"
 # the real sources through DPI-C, and a native test checks them alone.
 echo "== syncing the Main-served SCSI/MO code =="
 sh host/sync_main.sh "$WORK/host" || exit 1
+NEXT_DISK_SRC=""
+[ -f "$WORK/host/support/next/next_disk.cpp" ] && NEXT_DISK_SRC="$WORK/host/support/next/next_disk.cpp"
 HOSTSRC="host/next_host_dpi.cpp host/shim_impl.cpp \
-         $WORK/host/support/next/next_scsi.cpp $WORK/host/support/next/next_cdrom.cpp \
-         $WORK/host/support/next/next_cdrom_resp.cpp $WORK/host/support/next/next_cdrom_play.cpp \
-         $WORK/host/support/next/next_mo.cpp $WORK/host/support/next/next_rs.cpp"
+         $WORK/host/support/next/next_scsi.cpp $NEXT_DISK_SRC \
+         $WORK/host/support/next/next_cdrom.cpp $WORK/host/support/next/next_cdrom_resp.cpp \
+         $WORK/host/support/next/next_cdrom_play.cpp $WORK/host/support/next/next_mo.cpp \
+         $WORK/host/support/next/next_rs.cpp"
 HOSTINC="-CFLAGS -I$(pwd)/$WORK/host"
 echo "== building the native host test =="
 g++ -O1 -Wall -I"$WORK/host" -o "$WORK/host/test_next_host" host/test_next_host.cpp host/shim_impl.cpp \
@@ -117,7 +120,8 @@ if ! grep -q "\.sd_buff_addr(sd_buff_addr\[12:0\])" ../NeXT.sv; then
 	fail=1
 fi
 fail=0
-verilator --lint-only -Wno-fatal $DIAG_FLAGS \
+[ -f ../build_id.v ] || printf '`define BUILD_DATE "261213"\n' > ../build_id.v
+verilator --lint-only -Wno-fatal -Wno-USEBEFOREDECL $DIAG_FLAGS \
 	-I.. -I../sys --top-module emu ../NeXT.sv $NEXTSRC \
 	> "$WORK/vl_emu_lint.log" 2>&1 || true
 if grep -E "^%Error" "$WORK/vl_emu_lint.log" \
@@ -165,6 +169,7 @@ run tb_boot_mounts "$WORK/vl_tb_next_boot/tb_next_boot" +mountpolicy
 run tb_boot_noet "$WORK/vl_tb_next_boot/tb_next_boot" +netoff
 run tb_recording "$WORK/vl_tb_next_recording/tb_next_recording"
 run tb_recording_abort "$WORK/vl_tb_next_recording/tb_next_recording" +abortonly
+run tb_mwf       "$WORK/vl_tb_next_recording/tb_next_recording" +mwf
 
 if [ "${1:-}" = "post" ]; then
 	echo "--- full power-on system test (about 30 minutes, host-dependent) ---"

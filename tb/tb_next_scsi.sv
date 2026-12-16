@@ -2570,6 +2570,110 @@ initial begin
 	`include "tb_next_scsi_irq.svh"
 	`include "tb_next_scsi_dma_csr.svh"
 
+	//------------------------------------------------------------
+	// Shared floppy/SCSI DMA & 53C90 ESP protocol regressions
+	//------------------------------------------------------------
+	esp_wr8(6'h20, 8'h30);
+
+	// 1. Floppy overrun mid-sector -> drop flp_req/flp_select -> 0x45 -> WRITE(10)
+	ini_wr32(BUF);
+	ptr_wr32(6'h14, BUF + 32'd256);   // only 256 bytes for a 512B floppy sector
+	csr_cmd(8'h15);
+	flp_wr = 1; flp_len = 11'd512;
+	flp_select = 1; flp_req = 1;
+	repeat (400) @(posedge clk);
+	check(dut.flp_active == 1'b1, "flp overrun setup: floppy owns stalled DMA channel");
+	flp_req = 0; flp_select = 0;      // 82077 ST1_OR timeout + sf_access handover
+	repeat (8) @(posedge clk);
+	check(dut.flp_active == 1'b0 && dut.xst == 0,
+	      "flp overrun handover: dropping flp_req/flp_select releases flp_active");
+	esp_wr8(6'h03, 8'h45);            // DISABLE SELECTION/RESELECTION
+	wait_irq; read_intr(intr);
+	check(intr == 8'h08, "ESP 0x45 DISABLE SELECTION completes with INTR_FC (no INTR_ILL)");
+	for (i = 0; i < 512; i = i + 1) ram_put(BUF + i, 8'hC3 ^ i[7:0]);
+	select_atn10(8'h2A, 0, 0, 0, 0, 8'd2, 0, 0, 8'd1, 0);
+	wait_irq; read_intr(intr);
+	ini_wr32(BUF); ptr_wr32(6'h14, BUF + 32'd512); csr_cmd(8'h11);
+	esp_wr8(6'h00, 8'h00); esp_wr8(6'h01, 8'h02); esp_wr8(6'h03, 8'h90);
+	wait_irq; read_intr(intr);
+	finish_command(sts);
+	ok = (sts == 8'h00);
+	for (i = 0; i < 512; i = i + 1) if (disk[2*512 + i] !== (8'hC3 ^ i[7:0])) ok = 0;
+	check(ok, "WRITE(10) immediately after floppy overrun completes cleanly without timeout");
+
+	// 2. Multi-sector TRANSFER PAD (0x98) with ESPCTRL_MODE_DMA=0 & single-byte 0x18
+	select_atn10(8'h28, 0, 0, 0, 0, 8'd0, 0, 0, 8'd3, 0); // READ(10) 3 sectors
+	wait_irq; read_intr(intr);
+	esp_wr8(6'h20, 8'h20);   // MODE_DMA=0 (as Mach S5CSTATE_PADDING leaves it)
+	esp_wr8(6'h03, 8'h18);   // single-byte non-DMA TRANSFER PAD
+	wait_irq; read_intr(intr);
+	check(intr == 8'h10 && dut.buf_pos == 10'd1,
+	      "non-DMA TRANSFER PAD (0x18) consumes exactly 1 byte");
+	esp_wr8(6'h00, 8'hFF); esp_wr8(6'h01, 8'h05); // remaining 1535 bytes across 3 sectors
+	esp_wr8(6'h03, 8'h98);   // DMA TRANSFER PAD with MODE_DMA=0
+	wait_irq; read_intr(intr);
+	esp_rd8(6'h04, v);
+	finish_command(sts);
+	check(v[4] && (v[2:0] == 3'd3) && sts == 8'h00,
+	      "multi-sector DMA TRANSFER PAD (0x98) with MODE_DMA=0 drains 3 sectors without deadlock");
+
+	select_atn10(8'h2A, 0, 0, 0, 0, 8'd5, 0, 0, 8'd2, 0); // WRITE(10) 2 sectors
+	wait_irq; read_intr(intr);
+	esp_wr8(6'h00, 8'h00); esp_wr8(6'h01, 8'h04); // 1024 bytes
+	esp_wr8(6'h03, 8'h98);   // DMA TRANSFER PAD with MODE_DMA=0
+	wait_irq; read_intr(intr);
+	esp_rd8(6'h04, v);
+	finish_command(sts);
+	check(v[4] && (v[2:0] == 3'd3) && sts == 8'h00 && disk[5*512] == 0 && disk[6*512 + 511] == 0,
+	      "multi-sector DATA OUT TRANSFER PAD (0x98) with MODE_DMA=0 zero-pads 2 sectors cleanly");
+	esp_wr8(6'h20, 8'h30);
+
+	// 3. SELECT WITH ATN + DMA (0xC2), immediate MESSAGE REJECT, SET ATN + MSG_ABORT, DISCONNECT
+	ram_put(BUF+0, 8'h80);
+	for (i = 1; i < 7; i = i + 1) ram_put(BUF + i, 8'h00); // TEST UNIT READY
+	ini_wr32(BUF); ptr_wr32(6'h14, BUF + 32'd16); csr_cmd(8'h11);
+	esp_wr8(6'h04, 8'h00);
+	esp_wr8(6'h00, 7); esp_wr8(6'h01, 0);
+	esp_wr8(6'h03, 8'hC2);   // SELECT WITH ATN | DMA
+	wait_irq; read_intr(intr);
+	esp_rd8(6'h04, v);
+	finish_command(sts);
+	check(intr == 8'h18 && (v[2:0] == 3'd3) && sts == 8'h00,
+	      "SELECT WITH ATN + DMA (0xC2) streams IDENTIFY+CDB from RAM and reaches STATUS phase");
+
+	esp_wr8(6'h02, 8'h80);
+	esp_wr8(6'h04, 8'h00);
+	esp_wr8(6'h03, 8'h43);   // SELECT WITH ATN AND STOP
+	wait_irq; read_intr(intr);
+	esp_wr8(6'h02, 8'h01); esp_wr8(6'h02, 8'h03); esp_wr8(6'h02, 8'h01);
+	esp_wr8(6'h02, 8'h32); esp_wr8(6'h02, 8'h0F); esp_wr8(6'h02, 8'h08); // 6th byte left in FIFO
+	esp_wr8(6'h03, 8'h10);
+	wait_irq; read_intr(intr);
+	esp_rd8(6'h04, v);
+	esp_rd8(6'h07, sts);
+	check((v[2:0] == 3'd7) && (sts[4:0] == 5'd1),
+	      "extended SDTR enters PHASE_MI (MESSAGE REJECT) immediately before trailing FIFO byte");
+	esp_wr8(6'h03, 8'h01);
+	esp_wr8(6'h03, 8'h10);
+	wait_irq; read_intr(intr);
+	esp_rd8(6'h02, v);
+	check(v == 8'h07, "MESSAGE REJECT byte is 0x07");
+	esp_wr8(6'h03, 8'h12);
+	wait_irq; read_intr(intr);
+	esp_wr8(6'h03, 8'h27);
+	wait_irq; read_intr(intr);
+	check(intr == 8'h20, "ESP DISCONNECT (0x27) cleanly disconnects with INTR_DC");
+
+	select_atn6(8'h12, 0, 0, 0, 8'd54, 0);
+	wait_irq; read_intr(intr);
+	esp_wr8(6'h03, 8'h1A);
+	esp_rd8(6'h04, v);
+	check(v[2:0] == 3'd6, "ESP SET ATN (0x1A) transitions target to PHASE_MO");
+	esp_wr8(6'h02, 8'h06);
+	esp_wr8(6'h03, 8'h10);
+	wait_irq; read_intr(intr);
+	check(intr == 8'h20, "MSG_ABORT (0x06) aborts in-flight command and disconnects with INTR_DC");
+
 	check(zero_cause == 0,
 	      "the ESP never raised an interrupt whose cause reads back as zero");
 

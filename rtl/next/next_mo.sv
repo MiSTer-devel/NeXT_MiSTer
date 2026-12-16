@@ -1099,7 +1099,7 @@ always @(posedge clk) begin
 
 			if (drv_ins[dnum] && drv_spinning[dnum] &&
 			    drv_spiraling[dnum] && !drv_seeking[dnum] &&
-			    (dst == D_IDLE) &&
+			    (dst == D_IDLE) && !hst_act &&
 			    ((ecc_state == ECC_DONE) ||
 			     ((fmt_mode == FM_WRITE) && ecc_valid) ||
 			     fmt_read_overlap_ready)) begin

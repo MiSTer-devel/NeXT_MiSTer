@@ -227,7 +227,10 @@ always @(posedge clk) begin
 	if (!nreset || fill_we || sweep_on || pf_req || (tc != u_tc)) begin
 		for (ui = 0; ui < 2; ui = ui + 1) u_valid[ui] <= 0;
 	end
-	else if (pipe_hit) begin
+	// W_FLT installs a valid nonresident ATC entry (bit 45 = h_r = 0, pa = 0 = Boot ROM).
+	// Never promote nonresident entries into the micro-ATC: NeXTSTEP 3.3 sdmach skips
+	// pflushan in pmap_enter when old_pte == 0 and switches across threads sharing URP0.
+	else if (pipe_hit && pipe_ent[45]) begin
 		u_valid[l_row[4]] <= 1;
 		u_row[l_row[4]]   <= l_row;
 		u_tag[l_row[4]]   <= l_tag;
@@ -850,10 +853,13 @@ wire [31:0]   hn_pa   = hn_ttr ? c_hint_addr :
                         (tc_e && (uh_hit || hn_pipe)) ? (tc_p ? {uh_pa[19:1], c_hint_addr[12], c_hint_addr[11:0]}
                                                  : {uh_pa, c_hint_addr[11:0]})
                         : c_hint_addr;
+// Suppress fast-hit hints whenever a fault is signalling (!c_flt) or the matched
+// ATC entry is nonresident (!uh_ent[45]); otherwise fast_hit can return physical
+// page 0 (Boot ROM) D-cache bytes one clock before c_flt aborts the instruction.
 wire          mmu_quiet = (wst == W_IDLE) && !w_active && !pf_req && !pt_req &&
-                          !sweep_on && !fill_we;
-wire          hn_ok    = (hn_ttr || !tc_e || uh_hit || hn_pipe) && mmu_quiet &&
-                         !hn_ci && !hn_sprot;
+                          !sweep_on && !fill_we && !c_flt;
+wire          hn_ok    = (hn_ttr || !tc_e || ((uh_hit || hn_pipe) && uh_ent[45])) &&
+                         mmu_quiet && !hn_ci && !hn_sprot;
 // The hint's write side, registered with the rest: the page carries no
 // accumulated write protection (entry bit 0, or the TTR's W bit for a
 // transparent hint) and its modified bit is already set (entry bit 1: the

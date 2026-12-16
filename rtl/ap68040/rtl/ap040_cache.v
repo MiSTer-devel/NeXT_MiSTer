@@ -461,8 +461,12 @@ always @(posedge clk) begin
 		if (ce && cst == C_LOOK && !look_hit) fill_snooped <= 0;
 		if ((cst == C_FILL || cst == C_TAGW) && snoop_fill_row)
 			fill_snooped <= 1;
-		if (ce && rd_accept) look_snooped <= 0;
-		if ((rd_accept || cst == C_LOOK) && snoop_look_row)
+		// Track DMA snoops hitting the active lookup row across store_lookup_accept
+		// and C_PASS as well as loads: Cyclone V M10Ks return DONT_CARE on Port A when
+		// Port B writes the same ctag_ram row, which must not trigger a store-hit merge.
+		if (ce && (rd_accept || store_lookup_accept)) look_snooped <= 0;
+		if ((rd_accept || store_lookup_accept || cst == C_LOOK ||
+		     (cst == C_PASS && pass_store_chk)) && snoop_look_row)
 			look_snooped <= 1;
 		// The crossing read's second row, guarded the same way: set
 		// free-running from the read clock until the xlook arm consumes
@@ -802,7 +806,8 @@ wire iline_seed_read = (cst == C_LOOK) && look_hit && r_bank && !look2;
 wire iline_idle_read = idle_hit && c_instr;
 wire dline_read = (cst == C_LOOK) && look_hit && !r_bank && r_span2 && !look2;
 wire iline_tagw_read = (cst == C_TAGW) && r_bank && !fill_snooped && !snoop_fill_row;
-wire sline_read = (cst == C_PASS) && pass_store_chk && r_span2 && look_hit && !sline_ready;
+wire sline_read = (cst == C_PASS) && pass_store_chk && r_span2 && look_hit &&
+                  !look_snooped && !snoop_look_row && !sline_ready;
 wire iline_read = iline_seed_read || iline_idle_read || dline_read || iline_tagw_read || sline_read;
 wire [ROWIW-1:0] line_read_row = iline_idle_read ? {1'b1, c_addr[SETW+3:4]} : r_row;
 wire [1:0] line_read_way = iline_tagw_read ? r_way : hit_way;
@@ -830,6 +835,7 @@ wire [31:0] sp_w0 = (sp_a0 == 2'd0) ? data_q0 : (sp_a0 == 2'd1) ? data_q1 :
 wire [31:0] sp_w1 = (sp_a1 == 2'd0) ? data_q0 : (sp_a1 == 2'd1) ? data_q1 :
                     (sp_a1 == 2'd2) ? data_q2 : data_q3;
 wire store_hit_write = (cst == C_PASS) && pass_store_chk && m_ack && look_hit &&
+                       !look_snooped && !snoop_look_row &&
                        (!r_span2 || sline_ready);
 wire store_pair_write = store_hit_write && r_span2;
 wire fill_beat_write = ((cst == C_FILL) && r_issued && m_ack) || fill_line_write;
@@ -918,14 +924,20 @@ always @(posedge clk) begin
 			C_IDLE: begin
 				if (!c_req) err_hold <= 0;
 				if (cinv_req && !cinv_done) begin
-					iline_pending <= 0;
-					iline_valid <= 0;
-					// start at the selected bank (the data bank first
-					// when both are selected)
-					sweep_cnt <= (cinv_ic && !cinv_dc) ? {1'b1, {SETW{1'b0}}}
-					                                   : {ROWIW{1'b0}};
-					sweep_all <= 0;   // honour the cinv_ic/cinv_dc selects
-					cst <= C_SWEEP;
+					// CINV NC / CPUSH NC select neither cache bank; retire as a no-op.
+					if (!cinv_ic && !cinv_dc) begin
+						cinv_done <= 1;
+					end
+					else begin
+						iline_pending <= 0;
+						iline_valid <= 0;
+						// start at the selected bank (the data bank first
+						// when both are selected)
+						sweep_cnt <= (cinv_ic && !cinv_dc) ? {1'b1, {SETW{1'b0}}}
+						                                   : {ROWIW{1'b0}};
+						sweep_all <= 0;   // honour the cinv_ic/cinv_dc selects
+						cst <= C_SWEEP;
+					end
 				end
 				else if (iline_hit) begin
 					// Registered completion just like C_LOOK, from the
