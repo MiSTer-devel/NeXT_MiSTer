@@ -45,7 +45,7 @@ NEXTSRC="$RTL/next_system.sv $RTL/next_scr.sv $RTL/next_intc.sv \
          $RTL/next_rom.sv $RTL/next_bmap.sv $RTL/next_dma_stub.sv \
          $RTL/next_scc.sv $RTL/next_scsi.sv $RTL/next_cd_audio.sv $RTL/next_enet_dma.sv \
          $RTL/next_mo.sv $RTL/next_kms_snd.sv $RTL/next_snd_in.sv $RTL/next_audio_adc.sv \
-         $RTL/next_floppy.sv $RTL/next_printer.sv \
+         $RTL/next_floppy.sv $RTL/next_printer.sv $RTL/next_m2m_dma.sv \
          $RTL/next_ddram.sv $RTL/next_ddram_arb.sv \
          $RTL/next_enet_bridge.sv $RTL/next_exception_mailbox.sv $RTL/next_exception_trigger.sv $RTL/dpram.v"
 
@@ -98,6 +98,7 @@ vbuild tb_next_audio_adc tb_next_audio_adc.sv $RTL/next_audio_adc.sv ../sys/ltc2
 vbuild tb_next_sound_output tb_next_sound_output.sv $RTL/next_kms_snd.sv
 vbuild tb_next_adc_timing tb_next_adc_timing.sv ../sys/ltc2308.sv
 vbuild tb_next_printer   tb_next_printer.sv $RTL/next_printer.sv
+vbuild tb_next_m2m_dma   tb_next_m2m_dma.sv $RTL/next_m2m_dma.sv
 vbuild tb_next_kbd       tb_next_kbd.sv $RTL/next_kms_snd.sv
 vbuild tb_next_hardclock tb_next_hardclock.sv $RTL/next_timer.sv $RTL/next_intc.sv
 vbuild tb_next_video     tb_next_video.sv $RTL/next_video.sv $RTL/next_vram.sv $RTL/dpram.v
@@ -160,6 +161,7 @@ run tb_audio_adc "$WORK/vl_tb_next_audio_adc/tb_next_audio_adc"
 run tb_sound_output "$WORK/vl_tb_next_sound_output/tb_next_sound_output"
 run tb_adc_timing "$WORK/vl_tb_next_adc_timing/tb_next_adc_timing"
 run tb_printer   "$WORK/vl_tb_next_printer/tb_next_printer"
+run tb_m2m_dma   "$WORK/vl_tb_next_m2m_dma/tb_next_m2m_dma"
 run tb_kbd       "$WORK/vl_tb_next_kbd/tb_next_kbd"
 run tb_hardclock "$WORK/vl_tb_next_hardclock/tb_next_hardclock"
 run tb_video     "$WORK/vl_tb_next_video/tb_next_video"
