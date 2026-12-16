@@ -56,6 +56,7 @@ module next_scr #(
 	// floppy, otherwise the ROM's default order.  A CPU-only RESET leaves
 	// the battery-backed NVRAM untouched.
 	input   [2:0] boot_sel,
+	input         verbose_boot,
 	input         floppy_mounted,
 	input   [2:0] sd_lower_mounted,   // SCSI disks at targets 0-2, below the CD-ROM
 
@@ -250,6 +251,7 @@ wire [15:0] ck_out = ~ck_f2[15:0];
 
 // Full defaults exist only at FPGA configuration, just as battery-backed
 // storage acquires an initial image only when the core itself starts.
+reg force_4b = 1'b0;
 integer init_i;
 initial begin
 	for (init_i = 0; init_i < 32; init_i = init_i + 1) nvram[init_i] = 8'h00;
@@ -266,7 +268,7 @@ initial begin
 	// +verbosepot: Previous's 0x4B (verbose, extended, sound test) so the
 	// kernel boots in its text panel and its console lines can be read from
 	// the framebuffer dump
-	if ($test$plusargs("verbosepot")) nvram[14] = 8'h4B;
+	if ($test$plusargs("verbosepot")) begin nvram[14] = 8'h4B; force_4b = 1'b1; end
 `endif
 	nvram[30] = 8'hE0;
 	nvram[31] = 8'hEF;
@@ -323,6 +325,8 @@ always @(posedge clk) begin
 	//------------------------------------------------------------
 	boot_init <= 1'b0;
 	if (boot_init || config_reset) begin
+		// Toggle VERBOSE_POT (bit 3 = 0x08) on top of the ROM's quiet POST default (0x11).
+		if (!force_4b) nvram[14] <= verbose_boot ? 8'h19 : 8'h11;
 		for (i = 18; i < 30; i = i + 1)
 			nvram[i] <= boot_byte(i[4:0], bootdev, cd_unit);
 		ck_run <= 1'b1;

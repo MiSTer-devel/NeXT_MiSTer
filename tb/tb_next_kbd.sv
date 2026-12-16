@@ -31,13 +31,15 @@ reg         we = 0;
 reg   [1:0] be = 0;
 reg  [15:0] wdata = 0;
 wire [15:0] rdata;
-wire        int_keymouse, int_power;
+wire        int_keymouse, int_nmi, int_power;
+reg         swap_cmd_alt = 0;
 
 next_kms_snd #(.CLK_HZ(1000000)) dut
 (
 	.clk(clk), .reset(reset),
 	.ps2_key(ps2),
 	.ps2_mouse(ps2m),
+	.swap_cmd_alt(swap_cmd_alt),
 	.sel_kms(sel_kms),
 	.sel_csr(1'b0), .sel_sptr(1'b0), .sel_ptr(1'b0), .sel_ini(1'b0),
 	.addr(addr), .we(we), .be(be), .wdata(wdata), .rdata(rdata),
@@ -45,6 +47,7 @@ next_kms_snd #(.CLK_HZ(1000000)) dut
 	.m_dout(32'd0), .m_ack(1'b0), .m_err(1'b0),
 	.int_snd_ovrun(), .int_snd_out_dma(),
 	.int_keymouse(int_keymouse),
+	.int_nmi(int_nmi),
 	.int_power(int_power),
 	.sndin_active(), .sndin_clear(), .sndin_request(1'b0), .sndin_overrun(1'b0),
 	.audio_l(), .audio_r()
@@ -343,6 +346,29 @@ initial begin
 	reset = 0;
 	key(0, 0, 8'h09);
 	check(!int_power, "release after device reset cannot reassert power");
+
+	// Command + backquote raises INT_NMI without queueing KBD_INT, and
+	// writing NMI_RECEIVED (0x10) to KMS_Ctrl_KM clears it.
+	key(1, 1, 8'h1F); rd_km_data(d);   // Left Win (= Command when unswapped)
+	key(1, 0, 8'h0E);                  // backquote
+	check(int_nmi && !int_keymouse, "Win + backquote raises INT_NMI without KBD_INT");
+	kms_wr8(4'h1, 8'h10);              // NMI_RECEIVED W1C
+	@(negedge clk);
+	check(!int_nmi, "writing NMI_RECEIVED clears INT_NMI");
+	key(0, 0, 8'h0E); rd_km_data(d);
+	key(0, 1, 8'h1F); rd_km_data(d);
+
+	// With swap_cmd_alt=1, Left Alt is Command and triggers INT_NMI with backquote.
+	swap_cmd_alt = 1;
+	key(1, 0, 8'h11); rd_km_data(d);   // Left Alt (= Command when swapped)
+	key(1, 0, 8'h0E);                  // backquote
+	check(int_nmi && !int_keymouse, "Alt + backquote raises INT_NMI when swap_cmd_alt=1");
+	kms_wr8(4'h1, 8'h10);
+	@(negedge clk);
+	check(!int_nmi, "NMI_RECEIVED clear works in swapped mode");
+	key(0, 0, 8'h0E); rd_km_data(d);
+	key(0, 0, 8'h11); rd_km_data(d);
+	swap_cmd_alt = 0;
 
 	if (errors == 0) $display("ALL PASS");
 	else             $display("%0d FAILURES", errors);

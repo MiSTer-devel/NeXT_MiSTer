@@ -31,6 +31,7 @@ reg reset = 1;
 reg config_reset = 1;
 
 reg   [2:0] boot_sel = 0;
+reg         verbose_boot = 0;
 reg         floppy_mounted = 0;
 reg   [2:0] sd_lower_mounted = 0;
 reg         sel = 0;
@@ -48,7 +49,7 @@ next_scr #(.CLK_HZ(1000)) dut
 	.sel(sel), .reg_id(reg_id), .addr1(addr1), .we(we), .be(be),
 	.wdata(wdata), .rdata(rdata),
 	.scr1(32'h00012052),
-	.boot_sel(boot_sel), .floppy_mounted(floppy_mounted),
+	.boot_sel(boot_sel), .verbose_boot(verbose_boot), .floppy_mounted(floppy_mounted),
 	.sd_lower_mounted(sd_lower_mounted),
 	.timer_ipl7(), .led(), .rom_overlay(),
 	.softint1(), .softint2()
@@ -457,6 +458,13 @@ initial begin
 	boot_variant(3'd1, 3'b000, 1'b0);
 	check_short_command("s", "d", "short command clears the previous CD-ROM suffix");
 
+	// Verbose boot sets VERBOSE_POT (0x08 -> 0x19) and recomputes checksum.
+	verbose_boot = 1;
+	boot_variant(3'd0, 3'b000, 1'b0);
+	read_nvram_byte(5'd14, wb);
+	check(wb == 8'h19 && b30 == 8'h12 && b31 == 8'hF0,
+	      "verbose_boot sets VERBOSE_POT (0x19) with valid checksum 0x12F0");
+	verbose_boot = 0;
 
 	if (errors == 0) $display("ALL PASS");
 	else             $display("%0d FAILURES", errors);

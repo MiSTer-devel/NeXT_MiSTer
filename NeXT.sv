@@ -79,6 +79,8 @@ localparam CONF_STR = {
 	"O[58],Ethernet cable,Connected,Disconnected;",
 	"O[59],Audio input,Silence,ADC;",
 	"O[57:55],Boot device,Auto,Disk,Floppy,Network,ROM Default,Optical,CD-ROM probe;",
+	"O[60],Boot display,Graphical,Verbose;",
+	"O[61],Command key,Win (PC),Alt (NeXT);",
 	"-;",
 	"T[0],Reset;",
 	"R[0],Reset and close OSD;",
@@ -280,7 +282,9 @@ next_system #(
 
 	.ps2_key(ps2_key),
 	.ps2_mouse(ps2_mouse),
+	.swap_cmd_alt(status[61]),
 	.boot_sel(status[57:55]),
+	.verbose_boot(status[60]),
 	.ts_host(TIMESTAMP),
 	.enet_connected(enet_connected),
 

@@ -53,6 +53,7 @@ module next_kms_snd #(
 	input  [24:0] ps2_mouse,     // MiSTer mouse packet: [24] toggle strobe,
 	                             // [23:16] dy, [15:8] dx, [7:0] PS/2 status
 	                             // (bit0 L, bit1 R, bit4 Xsign, bit5 Ysign)
+	input         swap_cmd_alt,  // 1 = Alt is NeXT Command, Win is NeXT Alt
 
 	input         sel_kms,       // 0x0E000-0x0E00F
 	input         sel_csr,       // 0x00040-0x00043
@@ -78,6 +79,7 @@ module next_kms_snd #(
 	output        int_snd_ovrun,   // INT_SOUND_OVRUN level
 	output        int_snd_out_dma, // channel complete level
 	output        int_keymouse,    // INT_KEYMOUSE level
+	output        int_nmi,         // INT_NMI level (Command + backquote)
 	output reg    int_power,       // F10 held: separate INT_POWER, not a KMS event
 
 	// Codec input DMA lives in next_snd_in; share the KMS control/status.
@@ -117,6 +119,9 @@ reg  [1:0] ctrl_down;           // retain each Control key independently
 reg        caps_down;          // ignore typematic repeats when toggling Caps Lock
 
 assign int_keymouse = st_km[7];  // KBD_INT
+// Command + backquote sets NMI_RECEIVED (st_km[4]) and raises INT_NMI (bit 31,
+// IPL 7) directly for the NeXT ROM monitor without posting a normal KBD_INT.
+assign int_nmi      = st_km[4];  // NMI_RECEIVED
 
 // device enabled when one of the six poll-mask nibbles carries the
 // device address (kms_device_enabled in kms.c)
@@ -396,15 +401,16 @@ wire [15:0] mouse16 = {mouse_field(mouse_dy), ~m_right,
 function automatic [6:0] mod_bit;
 	input       ext;
 	input [7:0] c;
+	input       swp;
 	begin
 		mod_bit = 7'd0;
-		if (c == 8'h14) mod_bit = 7'h01;              // control (both)
-		else if (!ext && c == 8'h12) mod_bit = 7'h02; // left shift
-		else if (!ext && c == 8'h59) mod_bit = 7'h04; // right shift
-		else if (ext && c == 8'h1F) mod_bit = 7'h08;  // left win -> lcmd
-		else if (ext && c == 8'h27) mod_bit = 7'h10;  // right win -> rcmd
-		else if (!ext && c == 8'h11) mod_bit = 7'h20; // left alt
-		else if (ext && c == 8'h11) mod_bit = 7'h40;  // right alt
+		if (c == 8'h14) mod_bit = 7'h01;                               // control (both)
+		else if (!ext && c == 8'h12) mod_bit = 7'h02;                  // left shift
+		else if (!ext && c == 8'h59) mod_bit = 7'h04;                  // right shift
+		else if (ext && c == 8'h1F)  mod_bit = swp ? 7'h20 : 7'h08;    // left win
+		else if (ext && c == 8'h27)  mod_bit = swp ? 7'h40 : 7'h10;    // right win
+		else if (!ext && c == 8'h11) mod_bit = swp ? 7'h08 : 7'h20;    // left alt
+		else if (ext && c == 8'h11)  mod_bit = swp ? 7'h10 : 7'h40;    // right alt
 	end
 endfunction
 
@@ -584,11 +590,11 @@ always @(posedge clk) begin
 		//------------------------------------------------------------
 		ps2_toggle_d <= ps2_key[10];
 		if (ps2_event) begin : kbd_ev
-			reg [6:0] mb, nmods;
+			reg [6:0] mb, nmods, eff_mods;
 			reg [6:0] kc;
 			reg [1:0] nctrl;
 			reg ncaps, caps_event;
-			mb = mod_bit(ps2_ext, ps2_code);
+			mb = mod_bit(ps2_ext, ps2_code, swap_cmd_alt);
 			nmods = ps2_make ? (mods | mb) : (mods & ~mb);
 			nctrl = ctrl_down;
 			if (ps2_code == 8'h14) begin
@@ -604,14 +610,22 @@ always @(posedge clk) begin
 				caps_down <= ps2_make;
 			end
 			capslock <= ncaps;
+			eff_mods = nmods | (ncaps ? 7'h02 : 7'h00);
 			kc = next_key(ps2_ext, ps2_code);
 			// Previous's non-turbo RTC power request goes directly to the
 			// interrupt controller, independently of keyboard polling.
 			if (kc == 7'h58) int_power <= ps2_make;
+			// KMS_MAGIC_NMI_L / _R / _LR (kms.c): Command + backquote raises
+			// INT_NMI without queueing a normal key event.
+			else if (kbd_enabled && (km_address[3:1] == 3'd0) && ps2_make &&
+			         (kc == 7'h26) && (eff_mods[4:3] != 2'b00) &&
+			         (eff_mods[6:5] == 2'b00) && (eff_mods[2:0] == 3'b000)) begin
+				st_km <= st_km | NMI_RECEIVED;
+			end
 			else if ((kc != 0 || mb != 0 || caps_event) && kbd_enabled) begin
 				// kms_keydown()/kms_keyup()
 				km_data <= {4'b0001, km_address, 8'd0,
-				            1'b1, nmods | (ncaps ? 7'h02 : 7'h00),
+				            1'b1, eff_mods,
 				            !ps2_make, kc};
 				kms_interrupt;
 			end
