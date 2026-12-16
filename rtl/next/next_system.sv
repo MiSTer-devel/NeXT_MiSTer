@@ -16,8 +16,8 @@
 //    0x10000000-0x1FFFFFFF  RAM mirrors for memory write functions 0-3
 //    everything else        bus error (empty NeXTbus slots and so on)
 //
-//  The MWF mirrors are plain accesses for now (MWF0 = copy); the raster
-//  op write functions are a TODO documented in docs/PORTING.md.
+//  MWF0-3 implement the 2-bit Porter-Duff raster ops (AB, ceil(A+B),
+//  (1-A)B, A+B-AB) and constant readbacks (MWF0 = all-ones, MWF1-3 = 0).
 //
 //  The CPU bus is the 32-bit beat port of ap040_tg68k_compat with
 //  AP040_BUS32 (ap040_bus32_adapter.v: aligned longword beats with byte
@@ -423,7 +423,8 @@ always @(posedge clk) dev_reset <= reset | ~nresetout;
 // address decode
 //----------------------------------------------------------------------------
 
-localparam S_IDLE = 3'd0, S_INT = 3'd1, S_RAM = 3'd2, S_RAM_E = 3'd3, S_GAP = 3'd4;
+localparam S_IDLE = 3'd0, S_INT = 3'd1, S_RAM = 3'd2, S_RAM_E = 3'd3, S_GAP = 3'd4,
+           S_RAM_MWF_R = 3'd5, S_RAM_MWF_W = 3'd6;
 reg  [2:0] state;
 
 // The 16-bit view of the beat for the ROM, VRAM, BMAP and the device
@@ -447,10 +448,65 @@ wire d_rom  = (cpu_addr[31:17] == 15'h0000) || (cpu_addr[31:17] == {8'h01, 7'd0}
 wire d_io   = (cpu_addr[31:24] == 8'h02) &&
               ((cpu_addr[23:17] == 7'd0) || (cpu_addr[23:17] == 7'd8));
 wire d_bmap = (cpu_addr[31:16] == 16'h020C) || (cpu_addr[31:16] == 16'h820C);
-wire d_ram  = (cpu_addr[31:26] == 6'b000001) ||   // 0x04-0x07
-              (cpu_addr[31:28] == 4'h1);          // 0x10-0x1F MWF mirrors
-wire d_vram = (cpu_addr[31:24] == 8'h0B) ||
-              (cpu_addr[31:26] == 6'b000011);     // 0x0C-0x0F MWF mirrors
+wire d_ram_mwf  = (cpu_addr[31:28] == 4'h1);          // 0x10-0x1F MWF mirrors
+wire d_ram      = (cpu_addr[31:26] == 6'b000001) ||   // 0x04-0x07
+                  d_ram_mwf;
+wire d_vram_mwf = (cpu_addr[31:26] == 6'b000011);     // 0x0C-0x0F MWF mirrors
+wire d_vram     = (cpu_addr[31:24] == 8'h0B) ||
+                  d_vram_mwf;
+
+// NeXT monochrome 2-bit Porter-Duff Memory Write Functions (2bpp gray values
+// {0, 1, 2, 3} represent normalized coverage {0, 1/3, 2/3, 1}):
+//   MWF0 = round(A * B)          (multiply / mask; reads back 0xFFFFFFFF)
+//   MWF1 = min(1, A + B)         (saturating add / ceiling; reads back 0)
+//   MWF2 = round((1 - A) * B)    (erase / punch-out; reads back 0)
+//   MWF3 = round(A + B - A * B)  (Porter-Duff source-over; reads back 0)
+function automatic [1:0] mwf_ab;
+	input [1:0] a, b;
+	begin
+		case ({a, b})
+			4'b01_10, 4'b01_11,
+			4'b10_01, 4'b10_10,
+			4'b11_01: mwf_ab = 2'd1;
+			4'b10_11, 4'b11_10: mwf_ab = 2'd2;
+			4'b11_11: mwf_ab = 2'd3;
+			default:  mwf_ab = 2'd0;
+		endcase
+	end
+endfunction
+
+function automatic [1:0] mwf_pix;
+	input [1:0] fn, old_p, new_p;
+	reg [2:0] sum;
+	begin
+		sum = {1'b0, old_p} + {1'b0, new_p};
+		case (fn)
+			2'd0: mwf_pix = mwf_ab(old_p, new_p);
+			2'd1: mwf_pix = (sum >= 3'd3) ? 2'd3 : sum[1:0];
+			2'd2: mwf_pix = mwf_ab(old_p, ~new_p);
+			2'd3: mwf_pix = ~mwf_ab(~old_p, ~new_p);
+		endcase
+	end
+endfunction
+
+function automatic [15:0] mwf16;
+	input [15:0] old_w, new_w;
+	input  [1:0] fn;
+	integer k;
+	begin
+		for (k = 0; k < 8; k = k + 1)
+			mwf16[k*2 +: 2] = mwf_pix(fn, old_w[k*2 +: 2], new_w[k*2 +: 2]);
+	end
+endfunction
+
+function automatic [31:0] mwf32;
+	input [31:0] old_l, new_l;
+	input  [1:0] fn;
+	begin
+		mwf32 = {mwf16(old_l[31:16], new_l[31:16], fn),
+		         mwf16(old_l[15:0],  new_l[15:0],  fn)};
+	end
+endfunction
 
 wire d_any  = d_rom | d_io | d_bmap | d_ram | d_vram;
 
@@ -488,8 +544,10 @@ reg  walker_busy;
 // internal read data mux (valid in cycle S_INT)
 wire [15:0] rom_q, vram_q, io_rdata, bmap_rdata;
 wire        bmap_tpe_select;
+// NeXT MWF mirror reads return hardware constants (MWF0 = all-ones, MWF1..3 = 0).
+wire [15:0] vram_rdata = d_vram_mwf ? ((cpu_addr[25:24] == 2'd0) ? 16'hFFFF : 16'h0000) : vram_q;
 wire [15:0] int_rdata = sel_rom  ? rom_q :
-                        sel_vram ? vram_q :
+                        sel_vram ? vram_rdata :
                         sel_bmap ? bmap_rdata : io_rdata;
 
 assign en_m_ack = (state == S_RAM_E) && (dma_grant == G_ENET) && ram_ack;
@@ -633,16 +691,29 @@ always @(posedge clk) begin
 			else if (cpu_req) begin
 				if (!d_any) berr_hold <= 1;
 				else if (d_ram) begin
-					// one 32-bit transaction per beat
-					ram_req  <= 1;
-					ram_we   <= b_write;
-					ram_be   <= b_be;
-					ram_addr <= b_addr[25:2];
-					ram_din  <= b_wdata;
-					state    <= S_RAM;
-					if (!b_write) begin
-						sb_tag <= b_addr[31:4];
-						sb_ram <= 1;
+					if (d_ram_mwf && !b_write) begin
+						b_rdata <= (b_addr[27:26] == 2'd0) ? 32'hFFFF_FFFF : 32'h0000_0000;
+						b_ack   <= 1;
+					end
+					else if (d_ram_mwf) begin
+						ram_req  <= 1;
+						ram_we   <= 0;
+						ram_be   <= 4'b1111;
+						ram_addr <= b_addr[25:2];
+						state    <= S_RAM_MWF_R;
+					end
+					else begin
+						// one 32-bit transaction per beat
+						ram_req  <= 1;
+						ram_we   <= b_write;
+						ram_be   <= b_be;
+						ram_addr <= b_addr[25:2];
+						ram_din  <= b_wdata;
+						state    <= S_RAM;
+						if (!b_write) begin
+							sb_tag <= b_addr[31:4];
+							sb_ram <= 1;
+						end
 					end
 				end
 				else begin
@@ -701,6 +772,29 @@ always @(posedge clk) begin
 			end
 		end
 
+		// Two-beat main-RAM MWF write: read full 32-bit word, apply 2bpp Porter-Duff
+		// function across all 16 pixels, then write back under b_be byte enables.
+		S_RAM_MWF_R: begin
+			if (ram_ack) begin
+				ram_req <= 0;
+				ram_din <= mwf32(ram_dout, b_wdata, b_addr[27:26]);
+				state   <= S_RAM_MWF_W;
+			end
+		end
+
+		// Write composited 32-bit word back to main RAM and broadcast a D-cache
+		// snoop invalidation on the canonical 0x04..0x07 physical alias so cached
+		// backing-store reads observe the raster-op update immediately.
+		S_RAM_MWF_W: begin
+			ram_req        <= 1;
+			ram_we         <= 1;
+			ram_be         <= b_be;
+			ram_addr       <= b_addr[25:2];
+			dma_snoop_stb  <= 1;
+			dma_snoop_addr <= {6'b000001, b_addr[25:2], 2'b00};
+			state          <= S_RAM;
+		end
+
 		S_RAM_E: begin
 			if (ram_ack) begin
 				ram_req <= 0;
@@ -743,7 +837,9 @@ next_vram vram
 	.clk_a(clk),
 	.a_addr(cpu_addr[17:1]),
 	.a_we({2{sel_vram & is_write}} & lanes),
-	.a_din(cpu_dout),
+	// cpu_addr is set up on Port A during S_IDLE/S_GAP, so synchronous BRAM output
+	// vram_q already holds the old 16-bit word in S_INT for zero-wait RMW writes.
+	.a_din(d_vram_mwf ? mwf16(vram_q, cpu_dout, cpu_addr[25:24]) : cpu_dout),
 	.a_q(vram_q),
 	.clk_b(clk_vid),
 	.b_addr(scan_addr),
