@@ -42,6 +42,16 @@ reg   [1:0] be = 0;
 reg  [15:0] wdata = 0;
 wire [15:0] rdata;
 
+reg         nv_active = 0;
+reg   [4:0] nv_addr = 0;
+reg   [7:0] nv_wdata = 0;
+reg         nv_we = 0;
+wire  [7:0] nv_rdata;
+reg         nv_loaded = 0;
+wire        nv_dirty;
+reg         saw_nv_dirty = 0;
+always @(posedge clk) if (nv_dirty) saw_nv_dirty <= 1'b1;
+
 // CLK_HZ of 1000 puts a clock second within reach of a simulation
 next_scr #(.CLK_HZ(1000)) dut
 (
@@ -51,8 +61,12 @@ next_scr #(.CLK_HZ(1000)) dut
 	.scr1(32'h00012052),
 	.boot_sel(boot_sel), .verbose_boot(verbose_boot), .floppy_mounted(floppy_mounted),
 	.sd_lower_mounted(sd_lower_mounted),
+	.ts_host(33'd0),
 	.timer_ipl7(), .led(), .rom_overlay(),
-	.softint1(), .softint2()
+	.softint1(), .softint2(),
+	.nv_active(nv_active), .nv_addr(nv_addr), .nv_wdata(nv_wdata),
+	.nv_we(nv_we), .nv_rdata(nv_rdata), .nv_loaded(nv_loaded),
+	.nv_dirty(nv_dirty)
 );
 
 // one bus write to SCR2 byte 2
@@ -153,6 +167,38 @@ task read_clock;
 	end
 endtask
 
+// write the whole clock safely (zero seconds first, set date/hour/min, set
+// seconds last so a 1-second tick at CLK_HZ=1000 never fires mid-setup)
+task write_clock_wday;
+	input [7:0] sec, min, hour, wday, mday, month, year;
+	begin
+		rtc_send_byte(8'ha0); rtc_send_byte(8'h00); rtc_stop;
+		rtc_send_byte(8'ha1); rtc_send_byte(min);   rtc_stop;
+		rtc_send_byte(8'ha2); rtc_send_byte(hour);  rtc_stop;
+		rtc_send_byte(8'ha3); rtc_send_byte(wday);  rtc_stop;
+		rtc_send_byte(8'ha4); rtc_send_byte(mday);  rtc_stop;
+		rtc_send_byte(8'ha5); rtc_send_byte(month); rtc_stop;
+		rtc_send_byte(8'ha6); rtc_send_byte(year);  rtc_stop;
+		rtc_send_byte(8'ha0); rtc_send_byte(sec);   rtc_stop;
+	end
+endtask
+
+// Wait until r_sec wraps from 0x59 past midnight (handles tick landing right
+// after setting sec=0x59 before the first poll)
+task wait_sec_rollover;
+	reg [7:0] s1;
+	integer tries;
+	begin
+		s1 = 8'h59;
+		tries = 0;
+		while (s1 == 8'h59 && tries < 40) begin
+			repeat (40) @(posedge clk);
+			rtc_send_byte(8'h20); rtc_recv_byte(s1); rtc_stop;
+			tries = tries + 1;
+		end
+	end
+endtask
+
 // write the whole clock the way the guest does
 task write_clock;
 	input [7:0] sec, min, hour, mday, month, year;
@@ -220,7 +266,7 @@ task user_reset;
 		repeat (5) @(posedge clk);
 		reset = 0;
 		config_reset = 0;
-		repeat (5) @(posedge clk);
+		repeat (40) @(posedge clk);
 	end
 endtask
 
@@ -465,6 +511,116 @@ initial begin
 	check(wb == 8'h19 && b30 == 8'h12 && b31 == 8'hF0,
 	      "verbose_boot sets VERBOSE_POT (0x19) with valid checksum 0x12F0");
 	verbose_boot = 0;
+
+	//----------------------------------------------------------------
+	// Calendar midnight, month-length, weekday, and leap-year rollover
+	//----------------------------------------------------------------
+	// 1. Ordinary day + Saturday(7) -> Sunday(1): 26/05/16 23:59:59 -> 26/05/17 00:00:00
+	write_clock_wday(8'h59, 8'h59, 8'h23, 8'h07, 8'h16, 8'h05, 8'h26);
+	wait_sec_rollover;
+	read_clock;
+	check(r_year == 8'h26 && r_month == 8'h05 && r_mday == 8'h17 &&
+	      r_wday == 8'h01 && r_hour == 8'h00 && r_min == 8'h00 && r_sec <= 8'h02,
+	      "RTC midnight rollover: 26/05/16 Sat -> 26/05/17 Sun 00:00:00");
+
+	// 2. Non-leap Feb 28 -> Mar 01: 26/02/28 23:59:59 -> 26/03/01
+	write_clock_wday(8'h59, 8'h59, 8'h23, 8'h07, 8'h28, 8'h02, 8'h26);
+	wait_sec_rollover;
+	read_clock;
+	check(r_year == 8'h26 && r_month == 8'h03 && r_mday == 8'h01,
+	      "RTC non-leap Feb 28 rolls over to Mar 01 (2026)");
+
+	// 3. Leap-year Feb 28 -> Feb 29 -> Mar 01: 24/02/28 -> 24/02/29 -> 24/03/01
+	write_clock_wday(8'h59, 8'h59, 8'h23, 8'h04, 8'h28, 8'h02, 8'h24);
+	wait_sec_rollover;
+	read_clock;
+	check(r_year == 8'h24 && r_month == 8'h02 && r_mday == 8'h29 && r_wday == 8'h05,
+	      "RTC leap-year Feb 28 rolls over to Feb 29 (2024)");
+	write_clock_wday(8'h59, 8'h59, 8'h23, 8'h05, 8'h29, 8'h02, 8'h24);
+	wait_sec_rollover;
+	read_clock;
+	check(r_year == 8'h24 && r_month == 8'h03 && r_mday == 8'h01 && r_wday == 8'h06,
+	      "RTC leap-year Feb 29 rolls over to Mar 01 (2024)");
+
+	// 4. 30-day month Apr 30 -> May 01
+	write_clock_wday(8'h59, 8'h59, 8'h23, 8'h05, 8'h30, 8'h04, 8'h26);
+	wait_sec_rollover;
+	read_clock;
+	check(r_year == 8'h26 && r_month == 8'h05 && r_mday == 8'h01,
+	      "RTC 30-day Apr 30 rolls over to May 01");
+
+	// 5. Year-end & century wrap 99/12/31 -> 00/01/01, and year 00 (2000) leap Feb 28 -> 29
+	write_clock_wday(8'h59, 8'h59, 8'h23, 8'h06, 8'h31, 8'h12, 8'h99);
+	wait_sec_rollover;
+	read_clock;
+	check(r_year == 8'h00 && r_month == 8'h01 && r_mday == 8'h01 && r_wday == 8'h07,
+	      "RTC year-end 99/12/31 rolls over to 00/01/01");
+	write_clock_wday(8'h59, 8'h59, 8'h23, 8'h02, 8'h28, 8'h02, 8'h00);
+	wait_sec_rollover;
+	read_clock;
+	check(r_year == 8'h00 && r_month == 8'h02 && r_mday == 8'h29,
+	      "RTC year 00 (2000) is recognized as a leap year");
+
+	//----------------------------------------------------------------
+	// Persistent 32-byte NVRAM host load/save interface
+	//----------------------------------------------------------------
+	begin : nv_persist_blk
+		integer ni;
+		reg [7:0] saved_img [0:31];
+		// First generate a valid "en" NVRAM image, capture it through nv_rdata
+		boot_variant(3'd3, 3'b000, 1'b0); // "en", checksum 0x7B81
+		write_nvram_byte(5'd6, 8'hA5);    // custom guest byte + nv_dirty check
+		saw_nv_dirty = 0;
+		write_nvram_byte(5'd7, 8'h3C);
+		check(saw_nv_dirty, "guest NVRAM write asserts nv_dirty pulse");
+
+		nv_active = 1;
+		for (ni = 0; ni < 32; ni = ni + 1) begin
+			@(posedge clk);
+			nv_addr <= ni[4:0];
+			@(posedge clk);
+			@(posedge clk);
+			saved_img[ni] = nv_rdata;
+		end
+		nv_active = 0;
+		check(saved_img[0] == 8'h94 && saved_img[6] == 8'hA5 && saved_img[7] == 8'h3C &&
+		      saved_img[18] == "e" && saved_img[19] == "n",
+		      "host nv_rdata reads back live 32-byte NVRAM image");
+
+		// Wipe NVRAM with Disk policy, then reload saved_img via host nv_we
+		boot_variant(3'd1, 3'b001, 1'b0);
+		write_nvram_byte(5'd6, 8'h00);
+		write_nvram_byte(5'd7, 8'h00);
+
+		nv_active = 1;
+		for (ni = 0; ni < 32; ni = ni + 1) begin
+			@(posedge clk);
+			nv_addr  <= ni[4:0];
+			nv_wdata <= saved_img[ni];
+			nv_we    <= 1'b1;
+		end
+		@(posedge clk);
+		nv_we <= 1'b0;
+		nv_active <= 1'b0;
+		nv_loaded <= 1'b1;
+
+		// With nv_loaded=1 and boot_sel=Auto (0), user_reset preserves persisted "en"
+		boot_sel = 3'd0;
+		sd_lower_mounted = 3'b001; // HDD mounted, would normally pick "sd" if !nv_loaded
+		user_reset;
+		read_boot_state;
+		read_nvram_byte(5'd6, wb);
+		check(wb == 8'hA5 && boot_cmd[0] == "e" && boot_cmd[1] == "n",
+		      "nv_loaded=1 with Auto preserves persisted boot command and guest bytes");
+
+		// Explicit OSD boot_sel=Disk (1) still overrides boot_cmd while keeping guest byte 6
+		boot_sel = 3'd1;
+		user_reset;
+		read_boot_state;
+		read_nvram_byte(5'd6, wb);
+		check(wb == 8'hA5 && boot_cmd[0] == "s" && boot_cmd[1] == "d",
+		      "nv_loaded=1 with explicit Disk overrides command while keeping guest bytes");
+	end
 
 	if (errors == 0) $display("ALL PASS");
 	else             $display("%0d FAILURES", errors);

@@ -86,6 +86,15 @@ module next_system #(
 	input         verbose_boot,
 	input  [32:0] ts_host,       // host clock from hps_io TIMESTAMP (see next_scr)
 
+	// persistent 32-byte NVRAM host load/save interface (SD slot 6)
+	input         nv_active,
+	input   [4:0] nv_addr,
+	input   [7:0] nv_wdata,
+	input         nv_we,
+	output  [7:0] nv_rdata,
+	input         nv_loaded,
+	output        nv_dirty,
+
 	// external ethernet cable/backend state.  Internal loopback remains
 	// available inside next_enet_dma when this is false.
 	input         enet_connected,
@@ -1043,7 +1052,14 @@ next_scr #(.CLK_HZ(CLK_HZ), .CLK_REAL_HZ(CLK_REAL_HZ)) scr
 	.led(led),
 	.rom_overlay(),
 	.softint1(softint1),
-	.softint2(softint2)
+	.softint2(softint2),
+	.nv_active(nv_active),
+	.nv_addr(nv_addr),
+	.nv_wdata(nv_wdata),
+	.nv_we(nv_we),
+	.nv_rdata(nv_rdata),
+	.nv_loaded(nv_loaded),
+	.nv_dirty(nv_dirty)
 );
 
 // hardclock

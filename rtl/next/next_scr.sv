@@ -82,7 +82,16 @@ module next_scr #(
 
 	// soft interrupt levels (INT_SOFT1/INT_SOFT2), level signals
 	output        softint1,
-	output        softint2
+	output        softint2,
+
+	// persistent 32-byte NVRAM host load/save interface (SD slot 6)
+	input         nv_active,
+	input   [4:0] nv_addr,
+	input   [7:0] nv_wdata,
+	input         nv_we,
+	output  [7:0] nv_rdata,
+	input         nv_loaded,
+	output reg    nv_dirty
 );
 
 reg [7:0] scr2_0, scr2_1, scr2_2, scr2_3;
@@ -292,20 +301,23 @@ reg boot_init = 1'b1;
 
 wire       rtc_nvram_we = !reset && !(scr2_we && addr1 && be[1] && !w_scr2_2[0]) &&
                           rtc_step && (next_phase == 5'd16) && rtc_is_write && !rtc_is_clock;
-wire       ck_active    = ck_run && !(boot_init || config_reset);
-wire       ck_is_ovw    = (!force_4b && (ck_idx == 6'd14)) ||
+wire       ck_active    = ck_run && !(boot_init || config_reset) && !nv_active;
+wire       ck_is_ovw    = (!force_4b && !nv_loaded && (ck_idx == 6'd14)) ||
                           ((ck_idx >= 6'd18) && (ck_idx < 6'd30));
 // Toggle VERBOSE_POT (bit 3 = 0x08) on top of the ROM's quiet POST default (0x11).
 wire [7:0] ck_ovw_byte  = (ck_idx == 6'd14) ? (ck_verbose ? 8'h19 : 8'h11)
                                             : boot_byte(ck_idx[4:0], ck_bootdev, ck_cdu);
 wire [7:0] ck_acc_byte  = ck_prev_ovw ? ck_prev_byte : nvram_q;
-wire [4:0] nvram_addr   = ck_active ? ((ck_idx == 6'd31) ? 5'd30 :
+wire [4:0] nvram_addr   = nv_active ? nv_addr :
+                          ck_active ? ((ck_idx == 6'd31) ? 5'd30 :
                                        (ck_idx == 6'd32) ? 5'd31 : ck_idx[4:0])
                                     : rtc_addr[4:0];
-wire       nvram_we     = ck_active ? (((ck_idx < 6'd30) && ck_is_ovw) ||
+wire       nvram_we     = nv_active ? nv_we :
+                          ck_active ? (((ck_idx < 6'd30) && ck_is_ovw) ||
                                        (ck_idx == 6'd31) || (ck_idx == 6'd32))
                                     : rtc_nvram_we;
-wire [7:0] nvram_wdata  = ck_active ? ((ck_idx == 6'd31) ? ck_out[15:8] :
+wire [7:0] nvram_wdata  = nv_active ? nv_wdata :
+                          ck_active ? ((ck_idx == 6'd31) ? ck_out[15:8] :
                                        (ck_idx == 6'd32) ? ck_out[7:0]  : ck_ovw_byte)
                                     : rtc_wr_byte;
 
@@ -313,6 +325,7 @@ always @(posedge clk) begin
 	if (nvram_we) nvram[nvram_addr] <= nvram_wdata;
 	nvram_q <= nvram[nvram_addr];
 end
+assign nv_rdata = nvram_q;
 
 reg rtc_seeded = 1'b0;
 reg ts_flag = 1'b0;
@@ -358,6 +371,18 @@ wire  [7:0] cv_bcd_in   = (cv_st == CV_HOURS)  ? cv_hour_bcd :
                           (cv_st == CV_MONTHS) ? cv_mon_bcd  : cv_mday_bcd;
 wire  [7:0] cv_bcd_next = bcd_inc(cv_bcd_in);
 
+// BCD calendar leap-year & month-length decode for live midnight rollover:
+// 2-digit BCD {tens, ones} is divisible by 4 iff !ones[0] && (tens[0] == ones[1]).
+wire rtc_is_leap = !t_year[0] && (t_year[4] == t_year[1]);
+reg  [7:0] rtc_last_mday;
+always @(*) case (t_month)
+	8'h02: rtc_last_mday = rtc_is_leap ? 8'h29 : 8'h28;
+	8'h04, 8'h06, 8'h09, 8'h11: rtc_last_mday = 8'h30;
+	default: rtc_last_mday = 8'h31;
+endcase
+
+wire preserve_nvram = nv_loaded && ((boot_sel == 3'd0) || (boot_sel == 3'd4));
+
 always @(posedge clk) begin
 	//------------------------------------------------------------
 	// The NVRAM is battery backed on the real machine: it survives a
@@ -368,7 +393,11 @@ always @(posedge clk) begin
 	// command, and checksum the resulting live image.
 	//------------------------------------------------------------
 	boot_init <= 1'b0;
-	if (boot_init || config_reset) begin
+	nv_dirty  <= 1'b0;
+	if (nv_we) begin
+		ck_run <= 1'b0;
+	end
+	else if ((boot_init || config_reset) && !preserve_nvram) begin
 		ck_bootdev    <= bootdev;
 		ck_cdu        <= cd_unit;
 		ck_verbose    <= verbose_boot;
@@ -377,7 +406,7 @@ always @(posedge clk) begin
 		ck_sum        <= 20'd0;
 		ck_prev_valid <= 1'b0;
 	end
-	else if (ck_run) begin
+	else if (ck_run && !nv_active) begin
 		if (ck_prev_valid)
 			ck_sum <= ck_sum + (ck_prev_odd ? {12'd0, ck_acc_byte} : {4'd0, ck_acc_byte, 8'd0});
 		if (ck_idx < 6'd30) begin
@@ -407,10 +436,23 @@ always @(posedge clk) begin
 	sec_presc <= sec_tick ? 1'd0 : sec_presc + 1'd1;
 	if (sec_tick) begin
 		if (t_sec == 8'h59) begin
-			t_sec <= 0;
+			t_sec <= 8'h00;
 			if (t_min == 8'h59) begin
-				t_min <= 0;
-				t_hour <= (t_hour == 8'h23) ? 8'h00 : bcd_inc(t_hour);
+				t_min <= 8'h00;
+				if (t_hour == 8'h23) begin
+					t_hour <= 8'h00;
+					t_wday <= (t_wday == 8'h07) ? 8'h01 : (t_wday + 8'h01);
+					if (t_mday == rtc_last_mday) begin
+						t_mday <= 8'h01;
+						if (t_month == 8'h12) begin
+							t_month <= 8'h01;
+							t_year  <= (t_year == 8'h99) ? 8'h00 : bcd_inc(t_year);
+						end
+						else t_month <= bcd_inc(t_month);
+					end
+					else t_mday <= bcd_inc(t_mday);
+				end
+				else t_hour <= bcd_inc(t_hour);
 			end
 			else t_min <= bcd_inc(t_min);
 		end
@@ -508,18 +550,22 @@ always @(posedge clk) begin
 				scr2_2 <= {w_scr2_2[7:3], rtc_bit_out, w_scr2_2[1:0]};
 
 				if (next_phase == 5'd16) begin
-					if (rtc_is_write && rtc_is_clock) begin
-						case (rtc_addr[6:0])
-							7'h20: t_sec  <= rtc_wr_byte;
-							7'h21: t_min  <= rtc_wr_byte;
-							7'h22: t_hour <= rtc_wr_byte;
-							7'h24: t_mday <= rtc_wr_byte;
-							7'h25: t_month<= rtc_wr_byte;
-							7'h26: t_year <= rtc_wr_byte;
-							7'h31: clkctrl<= rtc_wr_byte;
-							7'h32: intctrl<= rtc_wr_byte;
-							default: ;
-						endcase
+					if (rtc_is_write) begin
+						if (rtc_is_clock) begin
+							case (rtc_addr[6:0])
+								7'h20: t_sec  <= rtc_wr_byte;
+								7'h21: t_min  <= rtc_wr_byte;
+								7'h22: t_hour <= rtc_wr_byte;
+								7'h23: t_wday <= rtc_wr_byte;
+								7'h24: t_mday <= rtc_wr_byte;
+								7'h25: t_month<= rtc_wr_byte;
+								7'h26: t_year <= rtc_wr_byte;
+								7'h31: clkctrl<= rtc_wr_byte;
+								7'h32: intctrl<= rtc_wr_byte;
+								default: ;
+							endcase
+						end
+						else if (!nv_active) nv_dirty <= 1'b1;
 					end
 					// address auto-increment with the wrap rules from
 					// oldrtc_interface_io()

@@ -150,9 +150,10 @@ for port in ("sd_lba", "sd_buff_din"):
 # The SCSI mount (img_mounted) carries the fixed disks and the CD-ROM, since
 # the CD-ROM is a SCSI target served by the same engine.
 DEVICES = [
-    ("img_mounted",  "scsi",    ("disk", "cd-rom")),
-    ("fimg_mounted", "floppy",  ("floppy",)),
-    ("oimg_mounted", "optical", ("optical",)),
+    ("img_mounted",   "scsi",    ("disk", "cd-rom")),
+    ("fimg_mounted",  "floppy",  ("floppy",)),
+    ("oimg_mounted",  "optical", ("optical",)),
+    ("nvimg_mounted", "nvram",   ("nvram",)),
 ]
 
 for wire, kind, words in DEVICES:
