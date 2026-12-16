@@ -64,6 +64,7 @@ next_scr #(.CLK_HZ(1000)) dut
 	.ts_host(33'd0),
 	.timer_ipl7(), .led(), .rom_overlay(),
 	.softint1(), .softint2(),
+	.scr2_0_out(), .scr2_3_out(),
 	.nv_active(nv_active), .nv_addr(nv_addr), .nv_wdata(nv_wdata),
 	.nv_we(nv_we), .nv_rdata(nv_rdata), .nv_loaded(nv_loaded),
 	.nv_dirty(nv_dirty)

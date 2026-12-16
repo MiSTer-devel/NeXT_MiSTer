@@ -25,40 +25,77 @@ module next_bmap
 
 	// bmap_tpe_select in bmap.c: set when both TPE bits (31 and 28) of
 	// register 0xD are written set, cleared when both are written clear
-	output reg    tpe_select
+	output reg    tpe_select,
+
+	// BMAP_BURWREN (reg 3) bits 29 and 28: DSP HREQ and TXD interrupt enables
+	output reg    dsp_hreq_en,
+	output reg    dsp_txdn_en
 );
 
-reg [31:0] regs [0:15];
+// Store the 16 x 32-bit (32 x 16-bit) BMAP register image in two 32x8 MLABs
+// with a 1-cycle deferred write + combinational collision bypass so Cyclone V
+// MLAB write pulses never race an asynchronous read.
+(* ramstyle = "MLAB, no_rw_check" *) reg [7:0] bmap_hi [0:31];
+(* ramstyle = "MLAB, no_rw_check" *) reg [7:0] bmap_lo [0:31];
+reg [31:0] hi_valid, lo_valid;
+reg        hi_pwe, lo_pwe;
+reg  [4:0] pwa;
+reg  [7:0] hi_pwd, lo_pwd;
 
-wire [3:0] ridx = addr[5:2];
+`ifdef VERILATOR
+integer mi;
+initial begin
+	for (mi = 0; mi < 32; mi = mi + 1) begin
+		bmap_hi[mi] = 8'd0;
+		bmap_lo[mi] = 8'd0;
+	end
+end
+`endif
 
-wire [31:0] rval_raw = regs[ridx];
-wire [31:0] rval_d = (rval_raw & ~32'h30000000) |
-                     (tpe_link ? 32'h10000000 : 32'h20000000);
-wire [31:0] rval = (ridx == 4'hD) ? rval_d : rval_raw;
+wire [4:0] hidx   = addr[5:1];
+wire [7:0] hi_raw = (hi_pwe && (pwa == hidx)) ? hi_pwd :
+                    (hi_valid[hidx] ? bmap_hi[hidx] : 8'h00);
+wire [7:0] lo_raw = (lo_pwe && (pwa == hidx)) ? lo_pwd :
+                    (lo_valid[hidx] ? bmap_lo[hidx] : 8'h00);
+wire [7:0] hi_d   = (hi_raw & ~8'h30) | (tpe_link ? 8'h10 : 8'h20);
 
-assign rdata = addr[1] ? rval[15:0] : rval[31:16];
-
-integer i;
+assign rdata = {((hidx == 5'h1A) ? hi_d : hi_raw), lo_raw};
 
 always @(posedge clk) begin
 	if (reset) begin
-		for (i = 0; i < 16; i = i + 1) regs[i] <= 32'd0;
-		tpe_select <= 0;
+		hi_valid    <= 32'd0;
+		lo_valid    <= 32'd0;
+		hi_pwe      <= 1'b0;
+		lo_pwe      <= 1'b0;
+		pwa         <= 5'd0;
+		hi_pwd      <= 8'd0;
+		lo_pwd      <= 8'd0;
+		tpe_select  <= 1'b0;
+		dsp_hreq_en <= 1'b0;
+		dsp_txdn_en <= 1'b0;
 	end
-	else if (sel & we) begin
-		if (!addr[1]) begin
-			if (be[1]) regs[ridx][31:24] <= wdata[15:8];
-			if (be[0]) regs[ridx][23:16] <= wdata[7:0];
-			// TPE bits live in the top byte of register 0xD
-			if (be[1] && ridx == 4'hD) begin
-				if ((wdata[15:8] & 8'h90) == 8'h90) tpe_select <= 1;
-				else if ((wdata[15:8] & 8'h90) == 8'h00) tpe_select <= 0;
+	else begin
+		if (hi_pwe) begin bmap_hi[pwa] <= hi_pwd; hi_valid[pwa] <= 1'b1; end
+		if (lo_pwe) begin bmap_lo[pwa] <= lo_pwd; lo_valid[pwa] <= 1'b1; end
+		hi_pwe <= 1'b0;
+		lo_pwe <= 1'b0;
+
+		if (sel & we) begin
+			pwa    <= hidx;
+			hi_pwe <= be[1];
+			lo_pwe <= be[0];
+			hi_pwd <= wdata[15:8];
+			lo_pwd <= wdata[7:0];
+			if (be[1]) begin
+				if (hidx == 5'h06) begin
+					dsp_hreq_en <= wdata[13];
+					dsp_txdn_en <= wdata[12];
+				end
+				if (hidx == 5'h1A) begin
+					if ((wdata[15:8] & 8'h90) == 8'h90)      tpe_select <= 1'b1;
+					else if ((wdata[15:8] & 8'h90) == 8'h00) tpe_select <= 1'b0;
+				end
 			end
-		end
-		else begin
-			if (be[1]) regs[ridx][15:8] <= wdata[15:8];
-			if (be[0]) regs[ridx][7:0]  <= wdata[7:0];
 		end
 	end
 end
