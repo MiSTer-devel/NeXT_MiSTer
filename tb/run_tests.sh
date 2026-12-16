@@ -43,7 +43,7 @@ CPUSRC="$CPU/ap040_tg68k_compat.v $CPU/ap040_core.v $CPU/ap040_bus16_adapter.v $
 NEXTSRC="$RTL/next_system.sv $RTL/next_scr.sv $RTL/next_intc.sv \
          $RTL/next_timer.sv $RTL/next_video.sv $RTL/next_vram.sv \
          $RTL/next_rom.sv $RTL/next_bmap.sv $RTL/next_dma_stub.sv \
-         $RTL/next_scc.sv $RTL/next_scsi.sv $RTL/next_cd_audio.sv $RTL/next_enet_dma.sv \
+         $RTL/z8530_scc.sv $RTL/next_scc.sv $RTL/next_scsi.sv $RTL/next_cd_audio.sv $RTL/next_enet_dma.sv \
          $RTL/next_mo.sv $RTL/next_kms_snd.sv $RTL/next_snd_in.sv $RTL/next_audio_adc.sv \
          $RTL/next_floppy.sv $RTL/next_printer.sv $RTL/next_m2m_dma.sv \
          $RTL/next_ddram.sv $RTL/next_ddram_arb.sv \
@@ -82,7 +82,7 @@ vbuild() {
 echo "== verilating benches =="
 vbuild tb_next_rtc       tb_next_rtc.sv $RTL/next_scr.sv
 vbuild tb_next_bmap      tb_next_bmap.sv $RTL/next_bmap.sv
-vbuild tb_next_scc       tb_next_scc.sv $RTL/next_scc.sv
+vbuild tb_next_scc       tb_next_scc.sv $RTL/z8530_scc.sv $RTL/next_scc.sv
 vbuild tb_next_esp       tb_next_esp.sv $RTL/next_scsi.sv
 vbuild tb_next_floppy    tb_next_floppy.sv $RTL/next_floppy.sv
 vbuild tb_next_flpdma    tb_next_flpdma.sv $RTL/next_floppy.sv $RTL/next_scsi.sv

@@ -30,7 +30,7 @@ module emu
 ///////// Default values for ports not used in this core /////////
 
 assign USER_OUT = '1;
-assign {UART_RTS, UART_TXD, UART_DTR} = 0;
+assign {UART_RTS, UART_DTR} = 0;
 assign {SD_SCK, SD_MOSI, SD_CS} = 'Z;
 assign {SDRAM_DQ, SDRAM_A, SDRAM_BA, SDRAM_CLK, SDRAM_CKE, SDRAM_DQML, SDRAM_DQMH, SDRAM_nWE, SDRAM_nCAS, SDRAM_nRAS, SDRAM_nCS} = 'Z;
 
@@ -63,7 +63,7 @@ assign VIDEO_ARY = (!ar) ? 12'd26 : 12'd0;
 
 `include "build_id.v"
 localparam CONF_STR = {
-	"NeXT;;",
+	"NeXT;UART9600:19200:38400:57600,MIDI;",
 	// SC slots: main remembers the mounted image in config/NeXT.s<n> and
 	// re-mounts it at core start, so the ROM auto-boots from the disk.
 	// The removable media (CD-ROM, floppy, MO) stay plain S slots.
@@ -79,6 +79,7 @@ localparam CONF_STR = {
 	"O[54:52],Network,Off,eth0,eth1,macvlan,tap0;",
 	"O[58],Ethernet cable,Connected,Disconnected;",
 	"O[59],Audio input,Silence,ADC;",
+	"O[62],Serial UART,Port A,Port B;",
 	"O[57:55],Boot device,Auto,Disk,Floppy,Network,ROM Default,Optical,CD-ROM probe;",
 	"O[60],Boot display,Graphical,Verbose;",
 	"O[61],Command key,Win (PC),Alt (NeXT);",
@@ -332,6 +333,14 @@ localparam DEBUG_EXCEPTIONS = 0;
 wire dbg_exception_valid;
 wire [511:0] dbg_exception;
 
+// Route MiSTer UART (Console / PPP / midilink MIDI) to Z8530 Port A (ttya /
+// MIDI unit 0) or Port B (ttyb / MIDI unit 1).  Idle serial RX line is mark.
+wire scc_txd_a, scc_rxd_a, scc_txd_b, scc_rxd_b;
+wire uart_on_b  = status[62];
+assign UART_TXD  = uart_on_b ? scc_txd_b : scc_txd_a;
+assign scc_rxd_a = uart_on_b ? 1'b1      : UART_RXD;
+assign scc_rxd_b = uart_on_b ? UART_RXD  : 1'b1;
+
 // CLK_HZ sets the machine's microsecond tick: with the 28 MHz system
 // clock this is a virtual microsecond (the machine runs at 112 percent
 // of real time, uniformly), chosen to satisfy the boot ROM's CPU-speed
@@ -448,6 +457,11 @@ next_system #(
 	.brx_data(brx_data),
 	.brx_ready(brx_ready),
 	.enet_mac(enet_mac),
+
+	.scc_txd_a(scc_txd_a),
+	.scc_rxd_a(scc_rxd_a),
+	.scc_txd_b(scc_txd_b),
+	.scc_rxd_b(scc_rxd_b),
 
 	.dbg_pc(),
 	.dbg_halted(),

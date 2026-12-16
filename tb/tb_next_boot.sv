@@ -164,6 +164,7 @@ next_system #(
 	.btx_q(btx_q), .btx_ack(btx_ack), .btx_done(btx_done),
 	.brx_start(brx_start), .brx_len(brx_len), .brx_valid(brx_valid),
 	.brx_data(brx_data), .brx_ready(brx_ready), .enet_mac(enet_mac),
+	.scc_txd_a(), .scc_rxd_a(1'b1), .scc_txd_b(), .scc_rxd_b(1'b1),
 
 	.dbg_pc(dbg_pc),
 	.dbg_halted(dbg_halted),
