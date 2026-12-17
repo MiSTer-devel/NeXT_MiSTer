@@ -229,6 +229,23 @@ static void disk_vhd_and_wbuf(void)
 	check(shim_write_calls == 0, "write buffer: dirty sector staged at LBA 40");
 	int r_rd = next_sd_service(0, &f, 1, 40, 512, 0);
 	check(r_rd == 0 && shim_write_calls == 1, "write buffer: overlapping read flushes dirty run before generic read");
+
+	// Reproduce real Main_MiSTer user_io.cpp unmount sequence: f.path is "" and
+	// FileClose(&f) closes filp BEFORE next_unmount(0) flushes pending runs.
+	f.path[0] = 0;
+	memset(shim_spi_buf, 0x5E, 512);
+	next_sd_service(0, &f, 2, 41, 512, 0);
+	FileClose(&f);
+	next_unmount(0);
+	{
+		FILE *vf = fopen(vhd_path, "rb");
+		uint8_t chk[512] = {};
+		if (vf) { fseek(vf, 41 * 512, SEEK_SET); (void)fread(chk, 1, 512, vf); fclose(vf); }
+		int ok41 = 1;
+		for (int j = 0; j < 512; j++) if (chk[j] != 0x5E) ok41 = 0;
+		check(ok41, "write buffer: unmount flushes dirty run via dup fd even when f.path is empty and filp is closed");
+	}
+	return;
 #endif
 
 	FileClose(&f);
@@ -287,6 +304,137 @@ static void mo_raw_od(const uint8_t *vec)
 	int ok = 1;
 	for (int i = 0; i < 1024; i++) if (disk_sec1[i] != (uint8_t)(i ^ 0x5C)) ok = 0;
 	check(ok, "raw MO: writing 1296B encoded sector 1 across 512B LBAs decodes to exact 1024B raw data");
+
+	// Disambiguate 82,944-byte (lcm(1024, 1296) = 81*1024 = 64*1296) raw .od vs ECC .mo images
+	const char *lcm_od = "build/host/test_lcm_raw.od";
+	FILE *lf = fopen(lcm_od, "wb");
+	for (int s = 0; s < 81; s++)
+	{
+		uint8_t sec[1024];
+		for (int i = 0; i < 1024; i++) sec[i] = (uint8_t)((s * 13 + i) ^ 0x91);
+		fwrite(sec, 1, 1024, lf);
+	}
+	fclose(lf);
+	FileOpen(&f, lcm_od);
+	writable = 1;
+	next_mount_hook(NEXT_MO_SLOT, lcm_od, &f, &writable);
+	check(next_mo_raw_active() && f.size == 81 * 1296,
+	      "raw MO: 82944B (lcm 1024/1296) non-RS .od image detected as 81-sector raw 1024B/sector");
+	next_unmount(NEXT_MO_SLOT);
+	FileClose(&f);
+
+	const char *lcm_mo = "build/host/test_lcm_ecc.mo";
+	lf = fopen(lcm_mo, "wb");
+	for (int s = 0; s < 64; s++)
+	{
+		uint8_t sec[1296];
+		memset(sec, 0, sizeof(sec));
+		for (int i = 0; i < 1024; i++) sec[i] = (uint8_t)((s + i) ^ 0x37);
+		next_mo_command(NEXT_MO_ECC_BLK | (NEXT_MO_ECC_ENCODE << 8), sec, 1296);
+		uint8_t out[1536];
+		next_mo_fill(NEXT_MO_ECC_BLK | (NEXT_MO_ECC_ENCODE << 8), out, 1536);
+		fwrite(out, 1, 1296, lf);
+	}
+	fclose(lf);
+	FileOpen(&f, lcm_mo);
+	writable = 1;
+	next_mount_hook(NEXT_MO_SLOT, lcm_mo, &f, &writable);
+	check(!next_mo_raw_active() && f.size == 64 * 1296,
+	      "ECC MO: 82944B (lcm 1024/1296) valid-RS .mo image kept as 64-sector 1296B/sector");
+	next_unmount(NEXT_MO_SLOT);
+	FileClose(&f);
+
+	// CD-Extra (Track 1 audio 0..149, Track 2 data 150..169): disc-absolute LBA addressing
+	const char *cue_bin = "build/host/test_cdextra.bin";
+	const char *cue_path = "build/host/test_cdextra.cue";
+	lf = fopen(cue_bin, "wb");
+	uint8_t csec[2352];
+	memset(csec, 0, sizeof(csec));
+	for (int s = 0; s < 170; s++)
+	{
+		memset(csec, (uint8_t)(s & 0xFF), sizeof(csec));
+		if (s == 166)
+		{
+			csec[16] = 1;
+			memcpy(csec + 17, "CD001", 5);
+			memcpy(csec + 24, "CDEXTRA!", 8);
+		}
+		fwrite(csec, 1, 2352, lf);
+	}
+	fclose(lf);
+	lf = fopen(cue_path, "wb");
+	fprintf(lf,
+	        "FILE \"test_cdextra.bin\" BINARY\n"
+	        "  TRACK 01 AUDIO\n"
+	        "    INDEX 01 00:00:00\n"
+	        "  TRACK 02 MODE1/2352\n"
+	        "    INDEX 01 00:02:00\n");
+	fclose(lf);
+	FileOpen(&f, cue_path);
+	writable = 0;
+	next_mount_hook(NEXT_CDROM_SLOT, cue_path, &f, &writable);
+	uint8_t cdbuf[512];
+	next_scsi_window_fill(NEXT_RESP_BLK | (3u << 20) | (2u << 16) | 0x4300, cdbuf, 512);
+	check(cdbuf[3] == 2 && cdbuf[6] == 2 && cdbuf[11] == 150,
+	      "CD-Extra: READ TOC fmt 1 reports session 2 data track 2 at LBA 150");
+	next_cdrom_fill(NEXT_CDROM_SLOT, 166 * 4, cdbuf, 512);
+	check(cdbuf[0] == 1 && !memcmp(cdbuf + 1, "CD001", 5) && !memcmp(cdbuf + 8, "CDEXTRA!", 8),
+	      "CD-Extra: next_cdrom_fill reads Track 2 PVD at disc-absolute LBA 166*4 without double-adding start");
+	next_unmount(NEXT_CDROM_SLOT);
+	FileClose(&f);
+
+	// Direct slot-5 raw .od image swap while a partial sector write is still dirty:
+	// user_io.cpp replaces sd_image[5].filp via FileClose+FileOpen BEFORE next_mount_hook.
+	// Disk A must receive the flushed sector and Disk B must NOT be overwritten.
+	const char *od_a = "build/host/test_swap_a.od";
+	const char *od_b = "build/host/test_swap_b.od";
+	for (int k = 0; k < 2; k++)
+	{
+		FILE *sf = fopen(k == 0 ? od_a : od_b, "wb");
+		uint8_t fill[1024];
+		memset(fill, k == 0 ? 0x11 : 0x22, sizeof(fill));
+		for (int s = 0; s < 4; s++) fwrite(fill, 1, 1024, sf);
+		fclose(sf);
+	}
+	FileOpen(&f, od_a, 1);
+	writable = 1;
+	next_mount_hook(NEXT_MO_SLOT, od_a, &f, &writable);
+	{
+		uint8_t enc0[1296];
+		memset(enc0, 0, sizeof(enc0));
+		memset(enc0, 0x7A, 1024);
+		next_rs_encode(enc0);
+		uint8_t b0[512], b1[512], b2[512];
+		next_mo_read(0, b0, 512);
+		next_mo_read(1, b1, 512);
+		next_mo_read(2, b2, 512);
+		memcpy(b0, enc0, 512);
+		memcpy(b1, enc0 + 512, 512);
+		memcpy(b2, enc0 + 1024, 272);
+		next_mo_write(2, b2, 512);
+		next_mo_write(0, b0, 512);
+		next_mo_write(1, b1, 512);
+	}
+	// Simulate user_io.cpp direct swap onto the same fileTYPE f before next_mount_hook:
+	FileClose(&f);
+	FileOpen(&f, od_b, 1);
+	writable = 1;
+	next_mount_hook(NEXT_MO_SLOT, od_b, &f, &writable);
+	next_unmount(NEXT_MO_SLOT);
+	FileClose(&f);
+	{
+		uint8_t chk_a[1024] = {}, chk_b[1024] = {};
+		FILE *fa = fopen(od_a, "rb"), *fb = fopen(od_b, "rb");
+		if (fa) { (void)fread(chk_a, 1, 1024, fa); fclose(fa); }
+		if (fb) { (void)fread(chk_b, 1, 1024, fb); fclose(fb); }
+		int oka = 1, okb = 1;
+		for (int i = 0; i < 1024; i++)
+		{
+			if (chk_a[i] != 0x7A) oka = 0;
+			if (chk_b[i] != 0x22) okb = 0;
+		}
+		check(oka && okb, "raw MO: direct slot-5 swap flushes dirty sector to old image without corrupting new image");
+	}
 }
 #endif
 

@@ -40,8 +40,10 @@ start:
         move.l  #unimp_handler,($2c).w
         move.l  #format_handler,($38).w
         move.l  #snan_handler,($d8).w
+        move.l  #unsupp_handler,($dc).w
         clr.l   (COUNT).l
         clr.l   (COUNT+4).l
+        clr.l   (COUNT+12).l
         lea     (FRAME).l,a1
         fsave   (a1)
         move.l  (a1),d0
@@ -217,11 +219,46 @@ compare_second_unimp:
         fnop
         move.l  (COUNT+8).l,d0
         check   d0,1,37
+
+        ; Reg-to-reg (opclass 000) FADD.X FP1,FP2 with SNaN FP1 and denorm FP2:
+        ; CMDREG1B must encode opclass 000 ($0522), STAG=3, DTAG=4, and ETEMP
+        ; must retain the unquieted SNaN (mantissa bit 62 clear).
+        move.l  #$7fff0000,($3400).l
+        move.l  #$00000000,($3404).l
+        move.l  #$00000001,($3408).l
+        move.l  #$00000000,($340c).l
+        move.l  #$00000000,($3410).l
+        move.l  #$00000005,($3414).l
+        fmovem.x ($3400).l,fp1/fp2
+        fadd.x  fp1,fp2
+        move.l  (COUNT+12).l,d0
+        check   d0,1,38
+        move.l  (FRAME).l,d0
+        check   d0,BUSY,39
+        move.l  (FRAME+64).l,d0
+        check   d0,$05220000,40
+        move.l  (FRAME+60).l,d0
+        and.l   #$e0000000,d0
+        check   d0,$60000000,41
+        move.l  (FRAME+68).l,d0
+        and.l   #$e0000000,d0
+        check   d0,$80000000,42
+        move.l  (FRAME+92).l,d0
+        check   d0,$00000000,43
+        move.l  (FRAME+96).l,d0
+        check   d0,$00000001,44
+        clr.l   (FRAME).l
+        frestore (FRAME).l
+
         check   sp,$e000,29
         move.w  #$600d,($f102).l
         bra.s   *
 unimp_handler:
         addq.l  #1,(COUNT).l
+        fsave   (FRAME).l
+        rte
+unsupp_handler:
+        addq.l  #1,(COUNT+12).l
         fsave   (FRAME).l
         rte
 format_handler:

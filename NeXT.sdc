@@ -3,12 +3,40 @@ derive_clock_uncertainty
 
 # core specific constraints
 
-# clk_sys (28 MHz, outclk_0) and clk_vid (100 MHz, outclk_1) exchange data
-# only through the dual-clock VRAM scan port and a 2FF synchronizer on the
-# vertical blank level, so they are timed as asynchronous groups.
-set_clock_groups -asynchronous \
-	-group [get_clocks {emu|pll|pll_inst|altera_pll_i|general[0].gpll~PLL_OUTPUT_COUNTER|divclk}] \
-	-group [get_clocks {emu|pll|pll_inst|altera_pll_i|general[1].gpll~PLL_OUTPUT_COUNTER|divclk}]
+# Pixel-clock domain (rtl/pll_vid.v, 100 MHz) -- asynchronous to all other domains.
+set_clock_groups -asynchronous -group [get_clocks {emu|pllv|*|divclk}]
+set_false_path -to [get_keepers {*_meta*}]
+
+# Pipelined AP68040 on clk_cpu (56 MHz = 2 x clk_sys 28 MHz, same PLL, aligned edges).
+# next_ap68040 runs its bus, transfer FSM, store buffer, and snoop presenter on
+# clk_cpu under bclk_en (high only on clk_cpu cycles ending on a clk_sys edge),
+# so all clk_cpu <-> clk_sys paths outside the bclk_en phase detector have a
+# full clk_sys period (2 clk_cpu cycles).
+set nxt_cpu_clk ""
+set nxt_sys_clk ""
+foreach_in_collection c [get_clocks {emu|pll|*divclk}] {
+	set pc [get_clock_info -period $c]
+	if {$pc eq ""} { continue }
+	foreach_in_collection s [get_clocks {emu|pll|*divclk}] {
+		set ps [get_clock_info -period $s]
+		if {$ps eq ""} { continue }
+		if {abs($ps - 2.0 * $pc) < 0.05} {
+			set nxt_cpu_clk [get_clock_info -name $c]
+			set nxt_sys_clk [get_clock_info -name $s]
+		}
+	}
+}
+if {$nxt_cpu_clk ne "" && $nxt_sys_clk ne ""} {
+	post_message -type info "NeXT.sdc: clk_cpu = $nxt_cpu_clk, clk_sys = $nxt_sys_clk"
+	set_multicycle_path -from [get_clocks $nxt_cpu_clk] -to [get_clocks $nxt_sys_clk] -setup -start 2
+	set_multicycle_path -from [get_clocks $nxt_cpu_clk] -to [get_clocks $nxt_sys_clk] -hold  -start 1
+	set_multicycle_path -from [get_clocks $nxt_sys_clk] -to [get_clocks $nxt_cpu_clk] -setup -end 2
+	set_multicycle_path -from [get_clocks $nxt_sys_clk] -to [get_clocks $nxt_cpu_clk] -hold  -end 1
+	set_multicycle_path -from [get_registers {*|cpu|g_bclk.ph_sys}] -to [get_clocks $nxt_cpu_clk] -setup -end 1
+	set_multicycle_path -from [get_registers {*|cpu|g_bclk.ph_sys}] -to [get_clocks $nxt_cpu_clk] -hold  -end 0
+} else {
+	post_message -type critical_warning "NeXT.sdc: clk_cpu/clk_sys not found; CPU2X paths are not constrained as multicycle"
+}
 
 # LTC2308 interface: core uses SCK_DIV=2 (7 MHz), long CONVST (2 us),
 # and two clk_sys cycles from CONVST falling to the first SDO capture.

@@ -59,21 +59,14 @@ wire [15:0] wmerged_lo = {be[1] ? wdata[15:8] : w32[15:8],  be[0] ? wdata[7:0] :
 always @(posedge clk) begin
 	if (reset) begin
 		stat <= 32'd0;
-		mask <= 32'd0;
+		mask <= FORCED_MASK;
 	end
 	else begin
-		// device release then request, then CPU write overrides
+		// device release then request; 0x02007000 (status) is strictly read-only to CPU writes
 		stat <= (stat & ~int_clr) | int_set;
 
-		if (sel & we) begin
-			if (reg_mask) begin
-				if (addr1) mask[15:0]  <= wmerged_lo | FORCED_MASK[15:0];
-				else       mask[31:16] <= wmerged_hi | FORCED_MASK[31:16];
-			end
-			else begin
-				if (addr1) stat[15:0]  <= wmerged_lo;
-				else       stat[31:16] <= wmerged_hi;
-			end
+		if (sel & we & reg_mask) begin
+			mask <= {addr1 ? mask[31:16] : wmerged_hi, addr1 ? wmerged_lo : mask[15:0]} | FORCED_MASK;
 		end
 	end
 end

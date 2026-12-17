@@ -37,7 +37,8 @@ module ap040_tg68k_compat
 	// to the cache's fills (cache_line_*).  0: the 16-bit port, as the
 	// Minimig build and the CPU bench use it (NeXT_MiSTer docs/PERF_PLAN.md
 	// stage 3).
-	parameter AP040_BUS32 = 0
+	parameter AP040_BUS32 = 0,
+	parameter AP040_NEXT_MAP = 0
 )
 (
 	input         clk,
@@ -171,10 +172,11 @@ ap040_bus_timeout #(.COUNTER_BITS(21)) core_stall_watchdog (
 	.clk(clk),
 	.nreset(nreset),
 	.req(mem_req),
-	.complete(mem_ack | mem_flt_mmu),
+	.complete(mem_ack | mem_flt_mmu | berr),
 	.berr(core_stall_flt)
 );
-wire        mem_flt = mem_flt_mmu | core_stall_flt;
+wire        mem_flt  = mem_flt_mmu;
+wire        berr_eff = berr | core_stall_flt;
 
 // MMU to cache
 wire        mm_req, mm_write, mm_instr;
@@ -204,6 +206,7 @@ wire        cinv_req, cinv_ic, cinv_dc, cinv_done;
 
 // control registers and PTEST/PFLUSH sideband
 wire [31:0] w_tc, w_urp, w_srp, w_itt0, w_itt1, w_dtt0, w_dtt1;
+wire        w_tc_we, w_mmu_cfg_we;
 wire        pt_req, pt_write, pt_done;
 wire [31:0] pt_addr, pt_mmusr;
 wire  [2:0] pt_fcw;
@@ -246,6 +249,8 @@ ap040_core #(
 	.itt1_out(w_itt1),
 	.dtt0_out(w_dtt0),
 	.dtt1_out(w_dtt1),
+	.tc_we_out(w_tc_we),
+	.mmu_cfg_we_out(w_mmu_cfg_we),
 	.pt_req(pt_req),
 	.pt_write(pt_write),
 	.pt_addr(pt_addr),
@@ -264,7 +269,7 @@ ap040_core #(
 
 	.ipl(ipl),
 	.ipl_autovector(ipl_autovector),
-	.berr(berr),
+	.berr(berr_eff),
 	.nmi_ack_toggle(nmi_ack_toggle),
 
 	.nresetout(nresetout),
@@ -290,6 +295,8 @@ ap040_mmu mmu (
 	.itt1(w_itt1),
 	.dtt0(w_dtt0),
 	.dtt1(w_dtt1),
+	.tc_we(w_tc_we),
+	.mmu_cfg_we(w_mmu_cfg_we),
 
 	.c_req(mem_req),
 	.c_write(mem_write),
@@ -413,12 +420,15 @@ if (AP040_ENABLE_CACHE != 0) begin : g_cache
 	// the bypass out of simulation programs, which run at low addresses
 	// and would otherwise lose all I-cache coverage.
 	wire cache_chip = (mm_addr[31:21] == 11'd0);          // $000000-$1fffff
+	wire cache_next = (mm_addr[31:26] == 6'b000001) ||    // 0x04000000-0x07FFFFFF Main RAM
+	                  (mm_addr[31:17] == 15'h0000)  ||    // 0x00000000-0x0001FFFF Boot ROM overlay
+	                  (mm_addr[31:17] == {8'h01, 7'd0});  // 0x01000000-0x0101FFFF Boot ROM
 	wire cache_win =
 		((mm_addr[31:27] == cache_z3_base0) && cache_z3_ena0) ||
 		((mm_addr[31:28] == cache_z3_base1) && cache_z3_ena1) ||
 		(!mm_addr[31:24] && (mm_addr[23] ^ |mm_addr[22:21]) && cache_z2_ena) ||
 		cache_chip;
-	wire cache_allow = cache_allow_all | cache_win;
+	wire cache_allow = cache_allow_all | ((AP040_NEXT_MAP != 0) ? cache_next : cache_win);
 
 	ap040_cache cache (
 		.clk(clk),
@@ -446,7 +456,7 @@ if (AP040_ENABLE_CACHE != 0) begin : g_cache
 		.c_wdata(mm_wdata),
 		.c_fc(mm_fc),
 		.c_nocache(mm_nocache | ~cache_allow |
-		           (mm_instr & cache_chip & ~cache_allow_all)),
+		           (mm_instr & cache_chip & ~cache_allow_all & (AP040_NEXT_MAP == 0))),
 		// Post stores to on-board RAM as the MiSTer wrapper does (its
 		// predicate: RAM or the VRAM window); the cache drains them from
 		// its captured copy, so the bench needs no queue of its own.  The
@@ -483,7 +493,7 @@ if (AP040_ENABLE_CACHE != 0) begin : g_cache
 		.m_line_valid((AP040_BUS32 != 0) && cache_line_valid),
 		.m_line_tag(cache_line_tag),
 		.m_line_data(cache_line_data),
-		.m_err(berr)
+		.m_err(berr_eff)
 	);
 end
 else begin : g_nocache
@@ -519,7 +529,7 @@ if (AP040_BUS32 == 0) begin : g_bus16
 		.clkena_in(clkena_in),
 
 		.mem_req(b_req),
-		.mem_berr(berr),
+		.mem_berr(berr_eff),
 		.mem_write(b_write),
 		.mem_instr(b_instr),
 		.mem_size(b_size),
@@ -563,7 +573,7 @@ else begin : g_bus32
 		.t_addr(b_addr),
 		.t_wdata(b_wdata),
 		.t_fc(b_fc),
-		.t_berr(berr),
+		.t_berr(berr_eff),
 		.t_ack(b_ack),
 		.t_rdata(b_rdata),
 		.t_active(),

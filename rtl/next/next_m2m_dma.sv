@@ -117,6 +117,8 @@ wire [31:0] m2r_next_p4 = m2r_next + 32'd4;
 wire [31:0] r2m_next_p4 = r2m_next + 32'd4;
 wire r2m_aligned = (r2m_next[1:0] == 2'b00) && (r2m_limit[3:0] == r2m_next[3:0]);
 wire m2r_aligned = (m2r_next[1:0] == 2'b00) && (m2r_limit[3:0] == m2r_next[3:0]);
+wire r2m_start_bad = (r2m_start[1:0] != 2'b00) || (r2m_stop[3:0] != r2m_start[3:0]) || (r2m_start > r2m_stop);
+wire m2r_start_bad = (m2r_start[1:0] != 2'b00) || (m2r_stop[3:0] != m2r_start[3:0]) || (m2r_start > m2r_stop);
 
 always @(posedge clk) begin : m2m_seq
 	reg r2m_comp_ev, m2r_comp_ev;
@@ -147,6 +149,14 @@ always @(posedge clk) begin : m2m_seq
 							r2m_next   <= r2m_start;
 							r2m_limit  <= r2m_stop;
 							r2m_csr[1] <= 1'b0;
+							if (r2m_start_bad) begin
+								r2m_csr[0]  <= 1'b0;
+								r2m_csr[4]  <= 1'b1;
+								m2m_running <= 1'b0;
+							end else if (r2m_start == r2m_stop) begin
+								r2m_csr[0]  <= 1'b0;
+								m2m_running <= 1'b0;
+							end
 						end else begin
 							r2m_csr[0]  <= 1'b0;
 							m2m_running <= 1'b0;
@@ -199,6 +209,13 @@ always @(posedge clk) begin : m2m_seq
 									m2r_next   <= m2r_start;
 									m2r_limit  <= m2r_stop;
 									m2r_csr[1] <= 1'b0;
+									if (m2r_start_bad) begin
+										m2r_csr[0]  <= 1'b0;
+										m2r_csr[4]  <= 1'b1;
+										m2m_running <= 1'b0;
+									end else if (m2r_start == m2r_stop) begin
+										m2r_csr[0] <= 1'b0;
+									end
 								end else begin
 									m2r_csr[0] <= 1'b0;
 								end
@@ -251,6 +268,14 @@ always @(posedge clk) begin : m2m_seq
 									r2m_next   <= r2m_start;
 									r2m_limit  <= r2m_stop;
 									r2m_csr[1] <= 1'b0;
+									if (r2m_start_bad) begin
+										r2m_csr[0]  <= 1'b0;
+										r2m_csr[4]  <= 1'b1;
+										m2m_running <= 1'b0;
+									end else if (r2m_start == r2m_stop) begin
+										r2m_csr[0]  <= 1'b0;
+										m2m_running <= 1'b0;
+									end
 								end else begin
 									r2m_csr[0]  <= 1'b0;
 									m2m_running <= 1'b0;
@@ -308,12 +333,18 @@ always @(posedge clk) begin : m2m_seq
 				if (r2m_next == r2m_limit) begin
 					r2m_csr[0]  <= 1'b0;
 					next_r2m_en = 1'b0;
+				end else if (!r2m_aligned || (r2m_next > r2m_limit)) begin
+					r2m_csr[0]  <= 1'b0;
+					r2m_csr[3]  <= 1'b1;
+					r2m_csr[4]  <= 1'b1;
+					next_r2m_en = 1'b0;
+					r2m_comp_ev = 1'b1;
 				end else begin
 					r2m_csr[0]  <= 1'b1;
 					next_r2m_en = 1'b1;
 				end
 			end
-			if (csr_cmd[3] && !r2m_comp_ev) r2m_csr[3] <= 1'b0;
+			if (csr_cmd[3] && (r2m_csr[0] || csr_cmd[0]) && !r2m_comp_ev) r2m_csr[3] <= 1'b0;
 		end
 
 		if (csr_wr_m2r && (csr_cmd != 8'd0)) begin
@@ -328,12 +359,18 @@ always @(posedge clk) begin : m2m_seq
 				if (m2r_next == m2r_limit) begin
 					m2r_csr[0]  <= 1'b0;
 					next_m2r_en = 1'b0;
+				end else if (!m2r_aligned || (m2r_next > m2r_limit)) begin
+					m2r_csr[0]  <= 1'b0;
+					m2r_csr[3]  <= 1'b1;
+					m2r_csr[4]  <= 1'b1;
+					next_m2r_en = 1'b0;
+					m2r_comp_ev = 1'b1;
 				end else begin
 					m2r_csr[0]  <= 1'b1;
 					next_m2r_en = 1'b1;
 				end
 			end
-			if (csr_cmd[3] && !m2r_comp_ev) m2r_csr[3] <= 1'b0;
+			if (csr_cmd[3] && (m2r_csr[0] || csr_cmd[0]) && !m2r_comp_ev) m2r_csr[3] <= 1'b0;
 		end
 
 		// Arm M2M burst engine when both channels are enabled and 16-byte burst aligned

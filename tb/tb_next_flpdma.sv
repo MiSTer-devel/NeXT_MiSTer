@@ -93,7 +93,7 @@ next_scsi #(.CLK_HZ(1000000)) scsi
 	.sd_unit(),
 	.sd_lba(), .sd_rd(), .sd_wr(), .sd_ack_in(1'b0), .sd_hold(1'b0),
 	.sd_buff_addr(9'd0), .sd_buff_dout(8'd0), .sd_buff_din(),
-	.sd_buff_wr(1'b0)
+	.sd_buff_wr(1'b0), .sd_busy(), .cd_fwd_stb(), .cd_rst_stb()
 );
 
 //----------------------------------------------------------------------------

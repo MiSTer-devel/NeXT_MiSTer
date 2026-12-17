@@ -1216,6 +1216,29 @@ den_s_cont:
 	; describes.  cputest FABS.D expects 30,dc plus EA $4201037A.
 	move.l	(unsup_fa).l,d0
 	chkl	d0,$3400,137
+	; Single/double subnormals must unpack into 80-bit extended ETEMP with
+	; STAG=5 ($A0000000), exponent $3F80/$3C00 (preserving sign), j-bit 0,
+	; and fraction shifted into bits 62..40 / 62..11 for Motorola FPSP get_op.
+	move.l	(unsup_fsave+60).l,d0
+	and.l	#$E0000000,d0
+	chkl	d0,$A0000000,680
+	move.l	(unsup_fsave+88).l,d0
+	chkl	d0,$3F800000,681
+	move.l	(unsup_fsave+92).l,d0
+	chkl	d0,$40000000,682
+	move.l	(unsup_fsave+96).l,d0
+	chkl	d0,$00000000,683
+
+	move.l	#$80400000,($3400).l	; negative denormalized single
+	lea	den_sn_cont(pc),a0
+	move.l	a0,(unsup_resume).l
+	fabs.s	($3400).l,fp1
+den_sn_cont:
+	subq.w	#1,(cnt_fpunsup).l
+	move.l	(unsup_fsave+88).l,d0
+	chkl	d0,$BF800000,684
+	move.l	(unsup_fsave+92).l,d0
+	chkl	d0,$40000000,685
 
 	move.l	#$00001200,($3410).l	; denormalized double
 	move.l	#$D400003F,($3414).l
@@ -1225,6 +1248,15 @@ den_d_op:
 	fabs.d	($3410).l,fp1
 den_d_cont:
 	chkcnt	cnt_fpunsup,2,101
+	move.l	(unsup_fsave+60).l,d0
+	and.l	#$E0000000,d0
+	chkl	d0,$A0000000,686
+	move.l	(unsup_fsave+88).l,d0
+	chkl	d0,$3C000000,687
+	move.l	(unsup_fsave+92).l,d0
+	chkl	d0,$009006A0,688
+	move.l	(unsup_fsave+96).l,d0
+	chkl	d0,$0001F800,689
 
 	move.l	#$00000000,($3420).l	; denormalized extended
 	move.l	#$00010000,($3424).l

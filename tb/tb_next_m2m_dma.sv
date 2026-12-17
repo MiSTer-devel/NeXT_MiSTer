@@ -123,6 +123,8 @@ initial begin
 	ok_flag = 1;
 	for (i = 0; i < 16; i = i + 1) if (ram[128 + i] != (32'hA500_0000 | i)) ok_flag = 0;
 	check(ok_flag, "64B M2M copy transferred all 16 longwords accurately");
+	csr_cmd(15'h01C0, 8'h08); // bare CLRCOMPLETE while ENABLE=0 must NOT clear COMPLETE
+	check(int_r2m_dma, "bare CLRCOMPLETE while ENABLE=0 retains COMPLETE for late ISR checks");
 	csr_cmd(15'h01D0, 8'h18); csr_cmd(15'h01C0, 8'h18);
 	check(!int_m2r_dma && !int_r2m_dma, "RESET|CLRCOMPLETE clears both M2M interrupts");
 
@@ -174,7 +176,9 @@ initial begin
 	wr32(15'h41C0, 32'h0400_0700); wr32(15'h41C4, 32'h0400_0710);
 	csr_cmd(15'h01D0, 8'h01); csr_cmd(15'h01C0, 8'h01);
 	repeat (40) @(negedge clk);
-	check(!int_r2m_dma && ram[448] == 32'h0, "misaligned (<16B multiple) M2M window does not transfer");
+	rd32(15'h01D0, v1);
+	check(!int_r2m_dma && int_m2r_dma && v1 == 32'h1800_0000 && ram[448] == 32'h0,
+	      "misaligned (<16B multiple) M2M window raises BUSEXC|COMPLETE without hanging ENABLE");
 	csr_cmd(15'h01D0, 8'h10); csr_cmd(15'h01C0, 8'h10);
 
 	// 5. Invalid physical RAM address -> BUSEXC | COMPLETE
@@ -199,6 +203,17 @@ initial begin
 	rd32(15'h41D0, v1);
 	check(!int_m2r_dma && !int_r2m_dma && v1 == 32'h0400_0100,
 	      "mid-flight RESET retires stalled RAM beat without advancing pointers");
+
+	// 7. Misaligned SUPDATE chained window raises BUSEXC|COMPLETE and stops
+	wr32(15'h41D0, 32'h0400_0100); wr32(15'h41D4, 32'h0400_0110);
+	wr32(15'h41D8, 32'h0400_0200); wr32(15'h41DC, 32'h0400_0208); // misaligned stop (!%16)
+	wr32(15'h41C0, 32'h0400_0700); wr32(15'h41C4, 32'h0400_0720);
+	csr_cmd(15'h01D0, 8'h03); csr_cmd(15'h01C0, 8'h01);
+	repeat (60) @(negedge clk);
+	rd32(15'h01D0, v1);
+	check(int_m2r_dma && v1 == 32'h1800_0000,
+	      "misaligned SUPDATE chained window raises BUSEXC|COMPLETE and disables channel");
+	csr_cmd(15'h01D0, 8'h10); csr_cmd(15'h01C0, 8'h10);
 
 	if (errors == 0) $display("ALL PASS");
 	else $fatal(1, "%0d errors", errors);

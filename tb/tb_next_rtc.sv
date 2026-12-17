@@ -42,15 +42,21 @@ reg   [1:0] be = 0;
 reg  [15:0] wdata = 0;
 wire [15:0] rdata;
 
+reg         nv_present = 0;
 reg         nv_active = 0;
 reg   [4:0] nv_addr = 0;
 reg   [7:0] nv_wdata = 0;
 reg         nv_we = 0;
 wire  [7:0] nv_rdata;
 reg         nv_loaded = 0;
-wire        nv_dirty;
+wire        nv_dirty, nv_owned;
 reg         saw_nv_dirty = 0;
 always @(posedge clk) if (nv_dirty) saw_nv_dirty <= 1'b1;
+
+reg [32:0] ts_host_r = 33'd0;
+reg  [1:0] ram_cfg   = 2'd3;
+reg        pot_on    = 1'b1;
+reg [47:0] rom_mac   = 48'd0;
 
 // CLK_HZ of 1000 puts a clock second within reach of a simulation
 next_scr #(.CLK_HZ(1000)) dut
@@ -59,15 +65,17 @@ next_scr #(.CLK_HZ(1000)) dut
 	.sel(sel), .reg_id(reg_id), .addr1(addr1), .we(we), .be(be),
 	.wdata(wdata), .rdata(rdata),
 	.scr1(32'h00012052),
-	.boot_sel(boot_sel), .verbose_boot(verbose_boot), .floppy_mounted(floppy_mounted),
+	.boot_sel(boot_sel), .verbose_boot(verbose_boot), .pot_on(pot_on),
+	.ram_cfg(ram_cfg), .rom_mac(rom_mac), .floppy_mounted(floppy_mounted),
 	.sd_lower_mounted(sd_lower_mounted),
-	.ts_host(33'd0),
+	.ts_host(ts_host_r),
 	.timer_ipl7(), .led(), .rom_overlay(),
 	.softint1(), .softint2(),
-	.scr2_0_out(), .scr2_3_out(),
+	.scr2_0_out(), .scr2_3_out(), .rtc_powerdown(),
+	.nv_present(nv_present),
 	.nv_active(nv_active), .nv_addr(nv_addr), .nv_wdata(nv_wdata),
 	.nv_we(nv_we), .nv_rdata(nv_rdata), .nv_loaded(nv_loaded),
-	.nv_dirty(nv_dirty)
+	.nv_dirty(nv_dirty), .nv_owned(nv_owned)
 );
 
 // one bus write to SCR2 byte 2
@@ -588,11 +596,26 @@ initial begin
 		      saved_img[18] == "e" && saved_img[19] == "n",
 		      "host nv_rdata reads back live 32-byte NVRAM image");
 
+		// Recompute valid NeXT 16-bit one's-complement checksum on saved_img[0..29]
+		begin : fix_saved_ck
+			reg [19:0] ssum;
+			reg [16:0] sf1, sf2;
+			ssum = 20'd0;
+			for (ni = 0; ni < 30; ni = ni + 2)
+				ssum = ssum + {4'd0, saved_img[ni], saved_img[ni+1]};
+			sf1 = {1'b0, ssum[15:0]} + {13'd0, ssum[19:16]};
+			sf2 = {1'b0, sf1[15:0]} + {16'd0, sf1[16]};
+			saved_img[30] = ~sf2[15:8];
+			saved_img[31] = ~sf2[7:0];
+		end
+
 		// Wipe NVRAM with Disk policy, then reload saved_img via host nv_we
 		boot_variant(3'd1, 3'b001, 1'b0);
 		write_nvram_byte(5'd6, 8'h00);
 		write_nvram_byte(5'd7, 8'h00);
 
+		boot_sel = 3'd0;
+		nv_present = 1'b1;
 		nv_active = 1;
 		for (ni = 0; ni < 32; ni = ni + 1) begin
 			@(posedge clk);
@@ -604,23 +627,221 @@ initial begin
 		nv_we <= 1'b0;
 		nv_active <= 1'b0;
 		nv_loaded <= 1'b1;
+		@(posedge clk);
+		check(nv_owned == 1'b1, "valid NI_RESET=9 + checksum NVRAM asserts nv_owned");
 
-		// With nv_loaded=1 and boot_sel=Auto (0), user_reset preserves persisted "en"
-		boot_sel = 3'd0;
-		sd_lower_mounted = 3'b001; // HDD mounted, would normally pick "sd" if !nv_loaded
+		// With valid NVRAM mounted and no OSD changes since mount, user_reset preserves persisted "en"
+		sd_lower_mounted = 3'b001; // HDD mounted, would normally pick "sd" if unmounted
+		saw_nv_dirty = 1'b0;
 		user_reset;
 		read_boot_state;
 		read_nvram_byte(5'd6, wb);
-		check(wb == 8'hA5 && boot_cmd[0] == "e" && boot_cmd[1] == "n",
-		      "nv_loaded=1 with Auto preserves persisted boot command and guest bytes");
+		check(wb == 8'hA5 && boot_cmd[0] == "e" && boot_cmd[1] == "n" && !saw_nv_dirty,
+		      "valid mounted NVRAM with unchanged OSD preserves boot command without nv_dirty");
 
-		// Explicit OSD boot_sel=Disk (1) still overrides boot_cmd while keeping guest byte 6
+		// Selective OSD delta patch 1: changing Memory (ram_cfg -> 32MB) patches ONLY bytes 10..11,
+		// preserving custom "en" boot command, POT byte 14, and guest byte 6!
+		ram_cfg = 2'd1;
+		saw_nv_dirty = 1'b0;
+		user_reset;
+		read_boot_state;
+		read_nvram_byte(5'd10, b0); read_nvram_byte(5'd11, b1);
+		read_nvram_byte(5'd6, wb);
+		check({b0, b1} == 16'h302D && wb == 8'hA5 &&
+		      boot_cmd[0] == "e" && boot_cmd[1] == "n" && saw_nv_dirty,
+		      "selective OSD patch: changing Memory updates ni_simm while keeping custom boot_cmd");
+
+		// Selective OSD delta patch 2: changing Self test Off (pot_on=0) patches ONLY byte 14!
+		pot_on = 1'b0;
+		saw_nv_dirty = 1'b0;
+		user_reset;
+		read_boot_state;
+		read_nvram_byte(5'd14, wb);
+		check(wb == 8'h00 && boot_cmd[0] == "e" && boot_cmd[1] == "n" && saw_nv_dirty,
+		      "selective OSD patch: Self test Off clears byte 14 while keeping custom boot_cmd");
+		pot_on  = 1'b1;
+		ram_cfg = 2'd3;
+		user_reset;
+
+		// Selective OSD delta patch 3: changing Boot device to Disk (1) overrides boot_cmd while keeping guest byte 6
 		boot_sel = 3'd1;
 		user_reset;
 		read_boot_state;
 		read_nvram_byte(5'd6, wb);
 		check(wb == 8'hA5 && boot_cmd[0] == "s" && boot_cmd[1] == "d",
 		      "nv_loaded=1 with explicit Disk overrides command while keeping guest bytes");
+
+		// Stream an all-zero (blank) 32-byte .nvr file with rom_mac seeded!
+		rom_mac = 48'h0000_0F12_3456;
+		nv_loaded = 1'b0;
+		saw_nv_dirty = 1'b0;
+		nv_active = 1'b1;
+		for (ni = 0; ni < 32; ni = ni + 1) begin
+			@(posedge clk);
+			nv_addr  <= ni[4:0];
+			nv_wdata <= 8'h00;
+			nv_we    <= 1'b1;
+		end
+		@(posedge clk);
+		nv_we <= 1'b0;
+		nv_active <= 1'b0;
+		@(posedge clk);
+		check(nv_owned == 1'b1, "all-0x00 blank .nvr asserts nv_owned");
+
+		boot_sel = 3'd0;
+		sd_lower_mounted = 3'b001;
+		user_reset;
+		read_boot_state;
+		read_nvram_byte(5'd0, b0);
+		read_nvram_byte(5'd1, b1);
+		read_nvram_byte(5'd2, wb);
+		check(b0 == 8'h94 && b1 == 8'h0F && wb == 8'h40,
+		      "blank .nvr first-boot restores factory header 0x94 0x0F 0x40 (NI_RESET=9)");
+		read_nvram_byte(5'd6, b0);
+		read_nvram_byte(5'd9, b1);
+		check(b0 == 8'h0F && b1 == 8'h56 && boot_cmd[0] == "s" && boot_cmd[1] == "d" && saw_nv_dirty,
+		      "blank .nvr seeds rom_mac bytes 4..9, applies Auto->sd, and pulses nv_dirty");
+		rom_mac = 48'd0;
+
+		// Stream an all-0xFF blank .nvr file -> also nv_owned=1 and auto-initialized!
+		saw_nv_dirty = 1'b0;
+		nv_active = 1'b1;
+		for (ni = 0; ni < 32; ni = ni + 1) begin
+			@(posedge clk);
+			nv_addr  <= ni[4:0];
+			nv_wdata <= 8'hFF;
+			nv_we    <= 1'b1;
+		end
+		@(posedge clk);
+		nv_we <= 1'b0;
+		nv_active <= 1'b0;
+		@(posedge clk);
+		check(nv_owned == 1'b1, "all-0xFF blank .nvr asserts nv_owned");
+		user_reset;
+		read_boot_state;
+		check(boot_cmd[0] == "s" && boot_cmd[1] == "d" &&
+		      b30 == 8'hA7 && b31 == 8'h8B && saw_nv_dirty,
+		      "all-0xFF blank .nvr initializes Auto->sd with checksum 0xA78B and nv_dirty");
+
+		// Subsequent guest writes in the same session still survive user_reset
+		write_nvram_byte(5'd5, 8'h42);
+		user_reset;
+		read_nvram_byte(5'd5, wb);
+		check(wb == 8'h42, "subsequent user_reset after blank init preserves guest NVRAM bytes");
+		write_nvram_byte(5'd5, 8'h00);
+
+		// Corrupt / non-NVRAM file (bad magic/checksum): nv_owned MUST stay 0 and
+		// rebuild MUST NOT pulse nv_dirty, while RAM NVRAM is rebuilt cleanly for boot!
+		saw_nv_dirty = 1'b0;
+		nv_active = 1'b1;
+		for (ni = 0; ni < 32; ni = ni + 1) begin
+			@(posedge clk);
+			nv_addr  <= ni[4:0];
+			nv_wdata <= 8'h4D + ni[7:0];
+			nv_we    <= 1'b1;
+		end
+		@(posedge clk);
+		nv_we <= 1'b0;
+		nv_active <= 1'b0;
+		@(posedge clk);
+		check(nv_owned == 1'b0, "corrupt/non-NVRAM image keeps nv_owned=0 (blocks auto-save)");
+		user_reset;
+		read_nvram_byte(5'd0, b0);
+		read_boot_state;
+		check(b0 == 8'h94 && b30 == 8'hA7 && b31 == 8'h8B && !saw_nv_dirty,
+		      "corrupt image rebuilds clean RAM NVRAM for boot without pulsing nv_dirty");
+		nv_present = 1'b0;
+	end
+
+	//----------------------------------------------------------------
+	// MC68HC68T1 accuracy: RTDATA idle high, burst-read wraps,
+	// RTC_FIRSTUP clear-on-read, clkctrl RTC_START stop/start, 12-hr rollover
+	//----------------------------------------------------------------
+	begin : mc68hc68t1_blk
+		reg [7:0] st0, st1, c0, s_a, s_b;
+		reg [15:0] scr2_w;
+
+		rtc_stop;
+		scr2_word1_read(scr2_w);
+		check(scr2_w[10] == 1'b1, "SCR2_RTDATA idles high when RTCE=0");
+
+		// Status reg 0x30: RTC_FIRSTUP (0x10) on first read, cleared to 0x00 on second read
+		rtc_send_byte(8'h30); rtc_recv_byte(st0); rtc_stop;
+		rtc_send_byte(8'h30); rtc_recv_byte(st1); rtc_stop;
+		check(st0 == 8'h10 && st1 == 8'h00,
+		      "RTC status 0x30 reports RTC_FIRSTUP (0x10) once and clears on read");
+
+		// Burst-read wrap 0x1F -> 0x00
+		user_reset;
+		rtc_send_byte(8'h1F);
+		rtc_recv_byte(b31);
+		rtc_recv_byte(b0);
+		rtc_stop;
+		check(b0 == 8'h94, "NVRAM burst read wraps 0x1F -> 0x00");
+
+		// Burst-read wrap 0x32 -> 0x20 (intctrl -> t_sec)
+		write_clock_wday(8'h34, 8'h12, 8'h08, 8'h02, 8'h15, 8'h06, 8'h26);
+		rtc_send_byte(8'hB2); rtc_send_byte(8'h05); rtc_stop;
+		rtc_send_byte(8'h32);
+		rtc_recv_byte(c0);
+		rtc_recv_byte(s_a);
+		rtc_stop;
+		check(c0 == 8'h05 && (s_a == 8'h34 || s_a == 8'h35),
+		      "Clock burst read wraps 0x32 -> 0x20");
+
+		// clkctrl (0x31) defaults to 0x80 (RTC_START); clearing bit 7 stops counter
+		rtc_send_byte(8'h31); rtc_recv_byte(c0); rtc_stop;
+		check(c0 == 8'h80, "RTC clkctrl (0x31) defaults to 0x80 (RTC_START)");
+		rtc_send_byte(8'hB1); rtc_send_byte(8'h00); rtc_stop; // stop clock
+		rtc_send_byte(8'h20); rtc_recv_byte(s_a); rtc_stop;
+		repeat (1500) @(posedge clk);
+		rtc_send_byte(8'h20); rtc_recv_byte(s_b); rtc_stop;
+		check(s_a == s_b, "clearing clkctrl[7] (RTC_STOP) halts RTC seconds counter");
+		rtc_send_byte(8'hB1); rtc_send_byte(8'h80); rtc_stop; // restart clock
+
+		// 12-hour mode (t_hour[7]=1): 11:59:59 AM (0x91) -> 12:00:00 PM (0xB2),
+		// and 11:59:59 PM (0xB1) -> 12:00:00 AM (0x92) + date advance
+		write_clock_wday(8'h59, 8'h59, 8'h91, 8'h03, 8'h10, 8'h07, 8'h26);
+		wait_sec_rollover;
+		read_clock;
+		check(r_hour == 8'hB2 && r_mday == 8'h10,
+		      "RTC 12-hour rollover: 11:59:59 AM (0x91) -> 12:00:00 PM (0xB2)");
+
+		write_clock_wday(8'h59, 8'h59, 8'hB1, 8'h03, 8'h10, 8'h07, 8'h26);
+		wait_sec_rollover;
+		read_clock;
+		check(r_hour == 8'h92 && r_mday == 8'h11 && r_wday == 8'h04,
+		      "RTC 12-hr midnight rollover: 11:59:59 PM (0xB1) -> 12:00:00 AM (0x92)");
+
+		// SIMM RAM size configuration (64MB=0xFB6D, 32MB=0x302D, 16MB=0x1005)
+		nv_loaded = 1'b0;
+		ram_cfg   = 2'd0; user_reset;
+		read_nvram_byte(5'd10, b0); read_nvram_byte(5'd11, b1);
+		check({b0, b1} == 16'hFB6D, "ram_cfg=0 (64MB) writes ni_simm = 0xFB6D");
+		ram_cfg   = 2'd1; user_reset;
+		read_nvram_byte(5'd10, b0); read_nvram_byte(5'd11, b1);
+		check({b0, b1} == 16'h302D, "ram_cfg=1 (32MB) writes ni_simm = 0x302D");
+		ram_cfg   = 2'd2; user_reset;
+		read_nvram_byte(5'd10, b0); read_nvram_byte(5'd11, b1);
+		check({b0, b1} == 16'h1005, "ram_cfg=2 (16MB) writes ni_simm = 0x1005");
+		ram_cfg   = 2'd3;
+
+		// Live guest NVRAM write while nv_active=1 (background SD save) must NOT drop!
+		nv_active = 1'b1;
+		saw_nv_dirty = 1'b0;
+		write_nvram_byte(5'd4, 8'hE7);
+		read_nvram_byte(5'd4, wb);
+		nv_active = 1'b0;
+		check(wb == 8'hE7 && saw_nv_dirty,
+		      "live guest NVRAM write/read succeeds unimpeded during background nv_active=1 save");
+
+		// Host TIMESTAMP in 2026 (1797465600 = 2026-12-17 00:00:00 UTC) seeds MC68HC68T1
+		// hex-decade year 0xC6 (12*10 + 6 = 126 -> 2026, matching Previous toBCDyr)
+		ts_host_r <= {1'b1, 32'd1797465600};
+		repeat (25000) @(posedge clk);
+		read_clock;
+		check(r_year == 8'hC6 && r_month == 8'h12 && r_mday == 8'h17,
+		      "2026 host TIMESTAMP seeds MC68HC68T1 hex-decade year 0xC6 (2026-12-17)");
 	end
 
 	if (errors == 0) $display("ALL PASS");

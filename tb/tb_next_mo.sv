@@ -1785,6 +1785,9 @@ initial begin
 	check(!dut.d_csr[0] && dut.d_csr[3] && dut.d_csr[4] &&
 	      dut.d_next == 32'h08000000,
 	      "rejected MO DMA access completes with BUSEXC and cannot advance");
+	csr_cmd(8'h10);
+	check(!dut.d_csr[4] && !dut.d_csr[3],
+	      "MO DMA_RESET clears BUSEXC and COMPLETE");
 
 	if (errors == 0) $display("ALL PASS");
 	else             $display("%0d FAILURES", errors);

@@ -448,7 +448,9 @@ endfunction
 // and the refill is always safe.  Both flags are set free-running --
 // the snoop is -- and consumed/cleared in the ce domain.
 wire snoop_fill_row = s_stb && !r_bank && (s_addr[SETW+3:4] == r_row[SETW-1:0]);
-wire snoop_look_row = s_stb && !c_instr && (s_addr[SETW+3:4] == a_set);
+wire snoop_look_row = s_stb &&
+                      ((cst == C_IDLE) ? (!c_instr && (s_addr[SETW+3:4] == a_set))
+                                       : (!r_bank  && (s_addr[SETW+3:4] == r_row[SETW-1:0])));
 wire snoop_xrow     = s_stb && (s_addr[SETW+3:4] == r_setB);
 reg  fill_snooped, look_snooped;
 always @(posedge clk) begin

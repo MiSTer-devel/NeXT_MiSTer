@@ -156,6 +156,30 @@ probe_packed:
         bne     fail
         cmpa.l  #RUNSP,sp
         bne     fail
+
+        ; Exercise single & double subnormal ETEMP unpacking through NeXT FPSP
+        move.w  #14,($f100).l
+        move.l  #$00400000,($3060).w ; +2^-127 single denormal
+        fmove.s ($3060).w,fp4
+        fadd.x  fp4,fp4              ; +2^-126 (minimum normal single = $00800000)
+        fmove.s fp4,($3064).w
+        cmpi.l  #$00800000,($3064).w
+        bne     fail
+        cmpa.l  #RUNSP,sp
+        bne     fail
+
+        move.w  #15,($f100).l
+        move.l  #$00080000,($3070).w ; +2^-1023 double denormal
+        clr.l   ($3074).w
+        fmove.d ($3070).w,fp4
+        fadd.x  fp4,fp4              ; +2^-1022 (minimum normal double = $00100000_00000000)
+        fmove.d fp4,($3078).w
+        cmpi.l  #$00100000,($3078).w
+        bne     fail
+        tst.l   ($307c).w
+        bne     fail
+        cmpa.l  #RUNSP,sp
+        bne     fail
         endif
 
         ; Separate operand-preparation issue in the exact kernel: restored

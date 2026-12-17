@@ -995,15 +995,20 @@ always @(posedge clk) begin
 		end
 
 		// DMA CSR command (OR of byte lanes, like DMA_CSR_Write)
-		if (sel_csr & we & (csr_or != 0)) begin
-			if (csr_or[4]) d_csr <= d_csr & ~8'b00001011;   // RESET
+		if (sel_csr & we & !addr[1] & (csr_or != 0)) begin : mo_csr_wr
+			reg set_busexc;
+			set_busexc = 0;
+			if (csr_or[4]) d_csr <= d_csr & ~8'b00011011;   // RESET (clears BUSEXC)
 			if (csr_or[1]) d_csr[1] <= 1;                   // SETSUPDATE
 			if (csr_or[0]) begin                            // SETENABLE
-				if (d_next[1:0] != 0 || d_limit[3:0] != 0)
+				if (d_next[1:0] != 0 || d_limit[3:0] != 0) begin
 					dma_bus_exception;
+					set_busexc = 1;
+				end
 				else d_csr[0] <= 1;
 			end
-			if (csr_or[3]) d_csr[3] <= 0;                   // CLRCOMPLETE
+			if (csr_or[3] && !set_busexc && !(csr_or[1] && !d_csr[0] && !csr_or[0]))
+				d_csr[3] <= 0;                              // CLRCOMPLETE
 		end
 
 		if (sel_ptr & we) begin
@@ -1252,8 +1257,8 @@ always @(posedge clk) begin
 		// ECC engine
 		//------------------------------------------------------------
 		if (!fmt_reset_bus) begin : ecc_eng
-		reg do_dma_done, do_dma_exc;
-		do_dma_done = 0; do_dma_exc = 0;
+		reg do_dma_done, do_dma_exc, do_ecc_done, ecc_done_arg;
+		do_dma_done = 0; do_dma_exc = 0; do_ecc_done = 0; ecc_done_arg = 0;
 		case (ecc_state)
 		ECC_FILL: begin
 			// dma_mo_read_memory: memory to the current input bank.
@@ -1340,9 +1345,9 @@ always @(posedge clk) begin
 						if (((csr2 & MOCSR2_ECC_BLOCKS) != 0) && ecc_repeat) begin
 							eccout <= eccin;
 							eccin <= eccout;
-							ecc_sequence_done(eccout);
+							do_ecc_done = 1'b1; ecc_done_arg = eccout;
 						end
-						else ecc_sequence_done(eccin);
+						else begin do_ecc_done = 1'b1; ecc_done_arg = eccin; end
 					end
 					else begin
 						rs_bank <= eccin;
@@ -1385,7 +1390,7 @@ always @(posedge clk) begin
 						if ((csr2 & MOCSR2_ECC_DIS) != 0) begin
 							if (ecc_repeat) begin
 								osp_int(8'h80);       // MOINT_DATA_ERR
-								ecc_sequence_done(~rs_bank);
+								do_ecc_done = 1'b1; ecc_done_arg = ~rs_bank;
 							end
 							else begin
 								osp_int(8'h88);       // DATA_ERR | ECC_DONE
@@ -1431,7 +1436,7 @@ always @(posedge clk) begin
 								ecc_limit_b[0] <= SECT_DATA;
 								ecc_limit_b[1] <= SECT_DATA;
 							end
-							ecc_sequence_done(~rs_bank);
+							do_ecc_done = 1'b1; ecc_done_arg = ~rs_bank;
 						end
 					end
 				end
@@ -1456,7 +1461,7 @@ always @(posedge clk) begin
 			// dma_mo_write_memory: consume the current output bank.
 			if (ecc_size_b[eccout] == 0) begin
 				do_dma_done = 1;
-				ecc_sequence_done(eccin);
+				do_ecc_done = 1'b1; ecc_done_arg = eccin;
 				mst <= M_IDLE;
 				m_req <= 0;
 			end
@@ -1496,7 +1501,7 @@ always @(posedge clk) begin
 			else if (tick) begin
 				// dma_mo_write_memory() stops the sequence when the output
 				// channel is not ready at its service interval.
-				ecc_sequence_done(eccin);
+				do_ecc_done = 1'b1; ecc_done_arg = eccin;
 			end
 		end
 
@@ -1527,6 +1532,7 @@ always @(posedge clk) begin
 
 		default: ;  // ECC_DONE: idle
 		endcase
+		if (do_ecc_done) ecc_sequence_done(ecc_done_arg);
 		if (do_dma_done) dma_done_disk;
 		if (do_dma_exc)  dma_bus_exception;
 		end

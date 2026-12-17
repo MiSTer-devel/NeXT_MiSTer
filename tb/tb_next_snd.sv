@@ -42,13 +42,15 @@ next_kms_snd #(.CLK_HZ(1000000)) dut
 		.ps2_key(11'd0),
 		.ps2_mouse(25'd0),
 		.swap_cmd_alt(1'b0),
+		.osd_power(1'b0),
+		.osd_nmi(1'b0),
 		.sel_kms(sel_kms), .sel_csr(sel_csr), .sel_sptr(sel_sptr),
 		.sel_ptr(sel_ptr), .sel_ini(sel_ini),
 		.addr(addr), .we(we), .be(be), .wdata(wdata), .rdata(rdata),
 		.m_req(m_req), .m_we(m_we), .m_addr(m_addr), .m_be(m_be),
 		.m_din(m_din), .m_dout(m_dout), .m_ack(m_ack), .m_err(m_err),
 	.int_snd_ovrun(int_snd_ovrun), .int_snd_out_dma(int_snd_out_dma),
-	.int_keymouse(), .int_nmi(), .int_power(),
+	.int_keymouse(), .int_nmi(), .int_power(), .soft_reset(),
 	.sndin_active(), .sndin_clear(), .sndin_request(1'b0), .sndin_overrun(1'b0),
 	.audio_l(audio_l), .audio_r(audio_r)
 );
@@ -157,9 +159,10 @@ initial begin
 	reset = 0;
 	repeat (10) @(posedge clk);
 
-	// TX status polls as idle
+	// TX status polls as idle; enable KMS_ENABLE before issuing commands
 	kms_rd8(4'h2, v);
 	check(v == 8'h00, "KMS TX status reads idle");
+	kms_wr8(4'h2, 8'h02);        // KMS_ENABLE = 1
 
 	// program the channel: 256 byte buffer
 	ptr_wr32(4'h0, 32'h04002000);
@@ -212,6 +215,49 @@ initial begin
 		      "sound DMA invalid high address reports BUSEXC without 24-bit wrap");
 		check(l[28] && l[27] && !l[24],
 		      "sound CSR: BUSEXC and COMPLETE set, ENABLE clear");
+
+		// 0xC7 (KMSCMD_ASNDOUT) direct stereo sample playback + KMS_ENABLE 1->0 reset
+		csr_cmd(8'h10); // DMA_RESET (no DMA armed)
+		kms_wr8(4'h2, 8'h02); // KMS_ENABLE = 1
+		kms_cmd(8'h0F, 32'h0); // enable sound out
+		repeat (6) kms_cmd(8'hC7, 32'h2345_6789);
+		repeat (16) @(posedge clk);
+		check(audio_l == 16'sh2345 && audio_r == 16'sh6789,
+		      "KMS 0xC7 (KMSCMD_ASNDOUT) streams direct stereo sample to audio_l/r");
+		kms_wr8(4'h2, 8'h00); // KMS_ENABLE 1 -> 0 resets KMS
+		repeat (4) @(posedge clk);
+		check(!dut.sndout_active, "KMS_ENABLE 1->0 transition resets KMS sound output");
+
+		// Fresh SIO_ENABLE (0x0F) while !sndout_active must flush residual afifo
+		// samples even when st_cmd was set to 0xC6 (st_cmd[3]==0) by a KMS/mouse IRQ.
+		kms_wr8(4'h2, 8'h02); // KMS_ENABLE = 1
+		kms_cmd(8'h0F, 32'h0); // enable sound out
+		repeat (4) kms_cmd(8'hC7, 32'h1111_2222);
+		kms_cmd(8'h07, 32'h0); // ordinary stop leaves queued samples in afifo
+		repeat (2) @(posedge clk);
+		check(dut.af_cnt != 0, "ordinary sound-out stop preserves buffered afifo frames");
+		kms_cmd(8'hC5, 32'h0000_0000); // triggers kms_interrupt -> st_cmd <= 0xC6
+		repeat (2) @(posedge clk);
+		check(dut.st_cmd == 8'hC6, "KMS response sets st_cmd readback to 0xC6");
+		kms_cmd(8'h0F, 32'h0); // fresh start must inspect cmd_reg[3], not st_cmd[3]
+		repeat (2) @(posedge clk);
+		check(dut.af_cnt == 0, "fresh sound-out start flushes afifo when st_cmd is 0xC6");
+		kms_cmd(8'h07, 32'h0);
+
+		// Direct non-DMA 0xC7 (ASNDOUT) playback when !sndout_active + TX_LOOP codes
+		repeat (4) kms_cmd(8'hC7, 32'h3456_789A);
+		repeat (16) @(posedge clk);
+		check(audio_l == 16'sh3456 && audio_r == 16'sh789A,
+		      "non-DMA 0xC7 (ASNDOUT) plays direct stereo sample when !sndout_active");
+
+		kms_wr8(4'h2, 8'h03); // KMS_ENABLE | TX_LOOP
+		kms_cmd(8'h0B, 32'h0);
+		kms_rd8(4'h0, v);
+		check(v[2] && v[1] && int_snd_ovrun && dut.st_cmd == 8'h0B,
+		      "TX_LOOP 0x0B sets SNDIN_DMA_REQUEST|OVERRUN, INT_SOUND_OVRUN, and st_cmd=0x0B");
+		kms_wr8(4'h0, 8'h02); // W1C SNDIN_DMA_OVERRUN
+		kms_wr8(4'h2, 8'h02); // exit TX_LOOP
+		check(!int_snd_ovrun, "W1C SNDIN_DMA_OVERRUN clears looped sound-in overrun");
 
 		if (errors == 0) $display("ALL PASS");
 	else             $display("%0d FAILURES", errors);

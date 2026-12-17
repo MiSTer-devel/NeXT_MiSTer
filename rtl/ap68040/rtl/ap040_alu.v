@@ -72,6 +72,20 @@ wire sub_extend = (op == `AP040_ALU_SUBX) && f_x;
 wire [32:0] add_full = {1'b0, bm} + {1'b0, am} + {32'd0, add_extend};
 wire [32:0] sub_full = {1'b0, bm} - {1'b0, am} - {32'd0, sub_extend};
 
+// carry out of the sized MSB position for byte/word needs the sized bit
+wire add_c  = (size == `AP040_SZ_B) ? add_full[8]  : (size == `AP040_SZ_W) ? add_full[16]  : add_full[32];
+wire sub_c  = (size == `AP040_SZ_B) ? sub_full[8]  : (size == `AP040_SZ_W) ? sub_full[16]  : sub_full[32];
+
+// explicit size selects: res_msb reads `size` from inside the function
+// body, which iverilog leaves out of a continuous assignment's sensitivity
+// (functions reading module state are only safe from the main @* block,
+// which reads szmask directly and so re-evaluates on every size change)
+wire add_r_msb  = (size == `AP040_SZ_B) ? add_full[7]  : (size == `AP040_SZ_W) ? add_full[15]  : add_full[31];
+wire sub_r_msb  = (size == `AP040_SZ_B) ? sub_full[7]  : (size == `AP040_SZ_W) ? sub_full[15]  : sub_full[31];
+
+wire add_v  = (a_msb == b_msb) && (add_r_msb  != a_msb);
+wire sub_v  = (a_msb != b_msb) && (sub_r_msb  == a_msb);
+
 always @* begin
 	fast_ok = 1'b1;
 	case (op)
@@ -86,20 +100,6 @@ always @* begin
 		default: begin fast_flags = flags_in; fast_ok = 1'b0; end
 	endcase
 end
-
-// carry out of the sized MSB position for byte/word needs the sized bit
-wire add_c  = (size == `AP040_SZ_B) ? add_full[8]  : (size == `AP040_SZ_W) ? add_full[16]  : add_full[32];
-wire sub_c  = (size == `AP040_SZ_B) ? sub_full[8]  : (size == `AP040_SZ_W) ? sub_full[16]  : sub_full[32];
-
-// explicit size selects: res_msb reads `size` from inside the function
-// body, which iverilog leaves out of a continuous assignment's sensitivity
-// (functions reading module state are only safe from the main @* block,
-// which reads szmask directly and so re-evaluates on every size change)
-wire add_r_msb  = (size == `AP040_SZ_B) ? add_full[7]  : (size == `AP040_SZ_W) ? add_full[15]  : add_full[31];
-wire sub_r_msb  = (size == `AP040_SZ_B) ? sub_full[7]  : (size == `AP040_SZ_W) ? sub_full[15]  : sub_full[31];
-
-wire add_v  = (a_msb == b_msb) && (add_r_msb  != a_msb);
-wire sub_v  = (a_msb != b_msb) && (sub_r_msb  == a_msb);
 
 // BCD helpers (byte only). The decimal corrections are applied to the
 // whole byte so a +/-6 low-nibble adjust ripples binary into the high

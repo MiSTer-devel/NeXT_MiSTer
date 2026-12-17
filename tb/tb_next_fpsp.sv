@@ -78,12 +78,12 @@ module tb_next_fpsp #(parameter [7:0] FPU_REVISION = 8'h41);
             old_state != dut.core.state) begin
             $display("RESTORE stage=%0d pc=%08x frame=%08x busy=%b cmd=%04x flags=%b",
                      stage, dut.core.pc_i, dut.core.ea_addr,
-                     dut.core.fp_restore_busy, dut.core.fp_restore_cmd1,
-                     dut.core.fp_restore_flags);
+                     dut.core.fp_restore_busy, dut.core.fpu_fstate_cmd1,
+                     dut.core.fpu_fstate_flags);
             $display("  et=%024x fpt=%024x stag=%x dtag=%x et15=%b fpt15=%b",
-                     dut.core.fp_restore_et, dut.core.fp_restore_fpt,
-                     dut.core.fp_restore_stag, dut.core.fp_restore_dtag,
-                     dut.core.fp_restore_et15, dut.core.fp_restore_fpt15);
+                     dut.core.fpu_fstate_et, dut.core.fpu_fstate_fpt,
+                     dut.core.fpu_fstate_stag, dut.core.fpu_fstate_dtag,
+                     dut.core.g_fpu.fpu.fr_et15, dut.core.g_fpu.fpu.fr_fpt15);
             // This fixture keeps the exception stack in low memory.
             if (dut.core.fp_restore_busy && dut.core.ea_addr < 32'hffc0)
                 $display("  CU_SAVEPC=%02x FP0=%x/%04x/%016x FP1=%x/%04x/%016x",
