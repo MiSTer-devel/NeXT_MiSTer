@@ -20,7 +20,7 @@ echo "PASS Improv frame regression revision=64 (eight configurations; packed inp
 VASM=${VASM:-/opt/amiga/bin/vasmm68k_mot}
 "$VASM" -m68040 -Fbin -quiet -DIMPROV=1 -DUSERMODE=1 -DIMPROV_TRACE_ONLY=1 \
     -o "$work/trace.bin" next_fpsp.s
-python3 ../rtl/AP68040/tb/bin2hex.py "$work/trace.bin" "$work/trace.hex"
+python3 ../rtl/ap68040/tb/bin2hex.py "$work/trace.bin" "$work/trace.hex"
 for latency in 0 3; do
     for fill in 0000 a55a; do
         for revision in 64 65; do

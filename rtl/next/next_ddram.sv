@@ -30,6 +30,7 @@ module next_ddram
 
 	// ram port (level req, level ack: ack holds until req drops)
 	input             ram_req,
+	input             ram_rom,     // 0 = 64 MB Main RAM (0x30000000), 1 = 128 KB Boot ROM (0x34000000)
 	input             ram_we,
 	input       [3:0] ram_be,      // [3] = MSB = lowest byte address
 	input      [23:0] ram_addr,    // 32-bit word index (64 MB)
@@ -40,8 +41,12 @@ module next_ddram
 	// stage 2b): valid only while it is whole (dropped for the duration
 	// of a burst), current across writes
 	output            ram_line_valid,
+	output            ram_line_rom,
 	output     [21:0] ram_line_tag,    // ram_addr[23:2]
 	output    [127:0] ram_line_data,   // word 0 in [127:96]
+	output            ram_line_pending,
+	output            ram_line_pending_rom,
+	output     [21:0] ram_line_pending_tag,
 
 	// MiSTer DDRAM interface
 	input             DDRAM_BUSY,
@@ -64,10 +69,12 @@ wire [3:0] be_rev = {ram_be[0], ram_be[1], ram_be[2], ram_be[3]};
 
 // the retained line
 reg [127:0] line;
+reg         line_rom;
 reg  [21:0] line_tag;
 reg         line_valid;
-wire        line_hit = line_valid && (line_tag == ram_addr[23:2]);
+wire        line_hit = line_valid && (line_rom == ram_rom) && (line_tag == ram_addr[23:2]);
 assign ram_line_valid = line_valid;
+assign ram_line_rom   = line_rom;
 assign ram_line_tag   = line_tag;
 assign ram_line_data  = line;
 wire [31:0] line_word = (ram_addr[1:0] == 2'd0) ? line[127:96] :
@@ -78,8 +85,13 @@ wire [31:0] line_word = (ram_addr[1:0] == 2'd0) ? line[127:96] :
 reg         busy;       // a line read is out: no new request until its last beat
 reg         beat;       // beats landed so far (0 or 1)
 reg   [1:0] want;       // the word the requester asked for
+reg         want_rom;
 reg  [21:0] want_tag;
 reg         acked;      // its word has been acknowledged already
+reg         orphan;     // ram_req dropped mid-transaction (warm sys_reset): drain & discard
+assign ram_line_pending     = busy && !orphan;
+assign ram_line_pending_rom = want_rom;
+assign ram_line_pending_tag = want_tag;
 
 wire [31:0] w_lo = bswap(DDRAM_DOUT[31:0]);    // even word of the beat
 wire [31:0] w_hi = bswap(DDRAM_DOUT[63:32]);   // odd word
@@ -93,13 +105,17 @@ always @(posedge clk) begin
 		busy       <= 0;
 		beat       <= 0;
 		acked      <= 0;
+		orphan     <= 0;
 		line_valid <= 0;
 	end
 	else begin
+		if (!ram_req && ((busy && !acked) || DDRAM_WE)) orphan <= 1;
+
 		if (!DDRAM_BUSY) begin
 			if (DDRAM_WE) begin
 				DDRAM_WE <= 0;
-				ram_ack  <= 1;      // write is done once accepted
+				if (orphan || !ram_req) orphan <= 0;
+				else                    ram_ack <= 1; // write is done once accepted
 			end
 			if (DDRAM_RD) DDRAM_RD <= 0;
 		end
@@ -108,7 +124,7 @@ always @(posedge clk) begin
 		if (busy && DDRAM_DOUT_READY) begin
 			if (!beat) begin
 				line[127:64] <= {w_lo, w_hi};
-				if (!want[1] && !acked) begin
+				if (!want[1] && !acked && !orphan && ram_req) begin
 					ram_dout <= want[0] ? w_hi : w_lo;
 					ram_ack  <= 1;
 					acked    <= 1;
@@ -117,22 +133,26 @@ always @(posedge clk) begin
 			end
 			else begin
 				line[63:0] <= {w_lo, w_hi};
-				if (want[1] && !acked) begin
+				if (want[1] && !acked && !orphan && ram_req) begin
 					ram_dout <= want[0] ? w_hi : w_lo;
 					ram_ack  <= 1;
 				end
-				line_tag   <= want_tag;
-				line_valid <= 1;
+				if (!orphan) begin
+					line_rom   <= want_rom;
+					line_tag   <= want_tag;
+					line_valid <= 1;
+				end
 				busy       <= 0;
 				beat       <= 0;
 				acked      <= 0;
+				orphan     <= 0;
 			end
 		end
 
 		if (!ram_req) ram_ack <= 0;
-		else if (!ram_ack && !busy && !DDRAM_RD && !DDRAM_WE) begin
+		else if (!ram_ack && !busy && !DDRAM_RD && !DDRAM_WE && !orphan) begin
 			if (ram_we) begin
-				DDRAM_ADDR     <= {5'b00110, 1'b0, ram_addr[23:1]};
+				DDRAM_ADDR     <= {5'b00110, ram_rom, ram_addr[23:1]};
 				DDRAM_BURSTCNT <= 8'd1;
 				DDRAM_DIN      <= {2{bswap(ram_din)}};
 				DDRAM_BE       <= ram_addr[0] ? {be_rev, 4'b0000} : {4'b0000, be_rev};
@@ -172,7 +192,7 @@ always @(posedge clk) begin
 				ram_ack  <= 1;
 			end
 			else begin
-				DDRAM_ADDR     <= {5'b00110, 1'b0, ram_addr[23:2], 1'b0};
+				DDRAM_ADDR     <= {5'b00110, ram_rom, ram_addr[23:2], 1'b0};
 				DDRAM_BURSTCNT <= 8'd2;
 				DDRAM_BE       <= 8'hFF;
 				DDRAM_RD       <= 1;
@@ -180,6 +200,7 @@ always @(posedge clk) begin
 				beat           <= 0;
 				acked          <= 0;
 				want           <= ram_addr[1:0];
+				want_rom       <= ram_rom;
 				want_tag       <= ram_addr[23:2];
 				// the old line is overwritten half by half as the burst
 				// lands: not a whole line to anyone until it is complete

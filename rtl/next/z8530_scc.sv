@@ -98,6 +98,7 @@ localparam [7:0] BREAK_THRESHOLD = 8'd176;
 
 reg [3:0] reg_ptr_a, reg_ptr_b;
 reg       rts_hold_a, rts_hold_b;
+reg       rx_rts_throttled_a, rx_rts_throttled_b;
 
 reg [7:0] wr0_a, wr1_a, wr2_a, wr3_a, wr4_a, wr5_a, wr6_a, wr7_a;
 reg [7:0] wr9_a, wr10_a, wr11_a, wr12_a, wr13_a, wr14_a, wr15_a;
@@ -124,6 +125,7 @@ reg        brg_out_a, brg_out_b;
 
 reg [2:0]  tx_state_a, tx_state_b;
 reg [7:0]  tx_shift_a, tx_shift_b;
+reg        tx_par_a, tx_par_b;
 reg [3:0]  tx_bit_cnt_a, tx_bit_cnt_b;
 reg [5:0]  tx_sample_cnt_a, tx_sample_cnt_b;
 reg        tx_out_a, tx_out_b;
@@ -172,9 +174,9 @@ always @(posedge clk or negedge reset_n) begin
     end
 end
 
-assign rtsa_n = ~(wr5_a[1] | rts_hold_a);
+assign rtsa_n = ~((wr5_a[1] | rts_hold_a) & ~rx_rts_throttled_a);
 assign dtra_n = ~wr5_a[7];
-assign rtsb_n = ~(wr5_b[1] | rts_hold_b);
+assign rtsb_n = ~((wr5_b[1] | rts_hold_b) & ~rx_rts_throttled_b);
 assign dtrb_n = ~wr5_b[7];
 
 assign txda = wr5_a[4] ? 1'b0 : tx_out_a;
@@ -222,29 +224,32 @@ always @(posedge clk or negedge reset_n) begin
         synca_sync  <= 3'b111;
         syncb_sync  <= 3'b111;
     end else begin
-        if (sample_en_a) begin
+        if (SINGLE_CLOCK != 0 || pclk_en) begin
             rxca_sync_s <= {rxca_sync_s[1:0], rxca};
             txca_sync_s <= {txca_sync_s[1:0], txca};
+            rxcb_sync_s <= {rxcb_sync_s[1:0], rxcb};
+            txcb_sync_s <= {txcb_sync_s[1:0], txcb};
+        end
+        if (sample_en_a) begin
             rxda_sync_s <= {rxda_sync_s[1:0], rxda};
         end
         if (sample_en_b) begin
-            rxcb_sync_s <= {rxcb_sync_s[1:0], rxcb};
-            txcb_sync_s <= {txcb_sync_s[1:0], txcb};
             rxdb_sync_s <= {rxdb_sync_s[1:0], rxdb};
         end
-        ctsa_sync  <= {ctsa_sync[1:0],  ctsa_n};
-        ctsb_sync  <= {ctsb_sync[1:0],  ctsb_n};
-        dcda_sync  <= {dcda_sync[1:0],  dcda_n};
-        dcdb_sync  <= {dcdb_sync[1:0],  dcdb_n};
+        ctsa_sync  <= {ctsa_sync[1:0],  wr14_a[4] ? rtsa_n : ctsa_n};
+        ctsb_sync  <= {ctsb_sync[1:0],  wr14_b[4] ? rtsb_n : ctsb_n};
+        dcda_sync  <= {dcda_sync[1:0],  wr14_a[4] ? dtra_n : dcda_n};
+        dcdb_sync  <= {dcdb_sync[1:0],  wr14_b[4] ? dtrb_n : dcdb_n};
         synca_sync <= {synca_sync[1:0], synca_n};
         syncb_sync <= {syncb_sync[1:0], syncb_n};
     end
 end
 
-wire rxca_tick = sample_en_a && (rxca_sync_s[2:1] == 2'b01);
-wire txca_tick = sample_en_a && (txca_sync_s[2:1] == 2'b01);
-wire rxcb_tick = sample_en_b && (rxcb_sync_s[2:1] == 2'b01);
-wire txcb_tick = sample_en_b && (txcb_sync_s[2:1] == 2'b01);
+wire trxc_sample_en = (SINGLE_CLOCK != 0) ? 1'b1 : pclk_en;
+wire rxca_tick = trxc_sample_en && (rxca_sync_s[2:1] == 2'b01);
+wire txca_tick = trxc_sample_en && (txca_sync_s[2:1] == 2'b01);
+wire rxcb_tick = trxc_sample_en && (rxcb_sync_s[2:1] == 2'b01);
+wire txcb_tick = trxc_sample_en && (txcb_sync_s[2:1] == 2'b01);
 
 //----------------------------------------------------------------------------
 // Baud Rate Generators: baud = f_src / (2 * (TC + 2) * ClockMode)
@@ -259,6 +264,8 @@ wire [15:0] brg_divisor_b     = (UNIPLUS_BAUD_PATCH_B != 0 && brg_divisor_b_raw 
 wire [16:0] brg_reload_b      = {1'b0, brg_divisor_b} + 17'd1;
 
 reg brg_tick_a, brg_tick_b;
+wire brg_zc_a_pulse = !chreset_a_cmd && brg_en_src_a && brg_enabled_a && (brg_counter_a == 17'd0);
+wire brg_zc_b_pulse = !chreset_b_cmd && brg_en_src_b && brg_enabled_b && (brg_counter_b == 17'd0);
 
 always @(posedge clk or negedge reset_n) begin
     if (!reset_n) begin
@@ -337,6 +344,22 @@ function [3:0] get_char_bits;
     end
 endfunction
 
+function calc_tx_parity;
+    input [7:0] d;
+    input [1:0] sel_bits;
+    input       even_p;
+    reg   [7:0] m;
+    begin
+        case (sel_bits)
+            2'b00: m = {3'b000, d[4:0]};
+            2'b01: m = {1'b0,   d[6:0]};
+            2'b10: m = {2'b00,  d[5:0]};
+            2'b11: m = d;
+        endcase
+        calc_tx_parity = (^m) ^ (~even_p);
+    end
+endfunction
+
 function [5:0] get_clk_mult;
     input [1:0] mode;
     begin
@@ -374,9 +397,11 @@ reg        tx_fifo_ren_a,    tx_fifo_ren_b;
 
 reg  [7:0] rx_fifo_wdata_a, rx_fifo_wdata_b;
 reg        rx_fifo_wen_a,   rx_fifo_wen_b;
-wire       rx_fifo_wfull_a, rx_fifo_wfull_b;
+wire       rx_fifo_wfull_a,  rx_fifo_wfull_b;
 wire       rx_fifo_rempty_a, rx_fifo_rempty_b;
-wire [7:0] rx_fifo_rdata_a, rx_fifo_rdata_b;
+wire       rx_fifo_rhigh_a,  rx_fifo_rhigh_b;
+wire       rx_fifo_rlow_a,   rx_fifo_rlow_b;
+wire [7:0] rx_fifo_rdata_a,  rx_fifo_rdata_b;
 
 wire rx_fifo_ren_a = read_done &&  a_b &&
                      (d_c || (RR8_CTRL_POP != 0 && !d_c && reg_ptr_a == 4'd8)) &&
@@ -396,6 +421,7 @@ always @(posedge clk or negedge reset_n) begin
     if (!reset_n) begin
         tx_state_a      <= TX_IDLE;
         tx_shift_a      <= 8'hFF;
+        tx_par_a        <= 1'b0;
         tx_bit_cnt_a    <= 4'd0;
         tx_sample_cnt_a <= 6'd0;
         tx_out_a        <= 1'b1;
@@ -420,6 +446,7 @@ always @(posedge clk or negedge reset_n) begin
                     tx_sample_cnt_a <= 6'd0;
                     if (!tx_fifo_rempty_a && tx_cts_ok_a) begin
                         tx_shift_a     <= tx_fifo_rdata_a;
+                        tx_par_a       <= calc_tx_parity(tx_fifo_rdata_a, wr5_a[6:5], wr4_a[1]);
                         tx_fifo_ren_a  <= 1'b1;
                         tx_byte_grab_a <= 1'b1;
                         tx_state_a     <= TX_START;
@@ -447,7 +474,7 @@ always @(posedge clk or negedge reset_n) begin
                     end
                 end
                 TX_PARITY: begin
-                    tx_out_a        <= ^tx_shift_a ^ ~wr4_a[1];
+                    tx_out_a        <= tx_par_a;
                     tx_sample_cnt_a <= tx_sample_cnt_a + 1'b1;
                     if (tx_sample_cnt_a == clk_mult_a) begin
                         tx_sample_cnt_a <= 6'd0;
@@ -486,6 +513,7 @@ always @(posedge clk or negedge reset_n) begin
     if (!reset_n) begin
         tx_state_b      <= TX_IDLE;
         tx_shift_b      <= 8'hFF;
+        tx_par_b        <= 1'b0;
         tx_bit_cnt_b    <= 4'd0;
         tx_sample_cnt_b <= 6'd0;
         tx_out_b        <= 1'b1;
@@ -510,6 +538,7 @@ always @(posedge clk or negedge reset_n) begin
                     tx_sample_cnt_b <= 6'd0;
                     if (!tx_fifo_rempty_b && tx_cts_ok_b) begin
                         tx_shift_b     <= tx_fifo_rdata_b;
+                        tx_par_b       <= calc_tx_parity(tx_fifo_rdata_b, wr5_b[6:5], wr4_b[1]);
                         tx_fifo_ren_b  <= 1'b1;
                         tx_byte_grab_b <= 1'b1;
                         tx_state_b     <= TX_START;
@@ -537,7 +566,7 @@ always @(posedge clk or negedge reset_n) begin
                     end
                 end
                 TX_PARITY: begin
-                    tx_out_b        <= ^tx_shift_b ^ ~wr4_b[1];
+                    tx_out_b        <= tx_par_b;
                     tx_sample_cnt_b <= tx_sample_cnt_b + 1'b1;
                     if (tx_sample_cnt_b == clk_mult_b) begin
                         tx_sample_cnt_b <= 6'd0;
@@ -689,7 +718,8 @@ always @(posedge clk or negedge reset_n) begin
                     RX_PARITY: begin
                         rx_sample_cnt_a <= rx_sample_cnt_a + 1'b1;
                         if (rx_sample_cnt_a == clk_mult_a) begin
-                            rx_parity_err_a <= (^rx_shift_a ^ rx_data_a) == wr4_a[1];
+                            if ((^rx_shift_a ^ rx_data_a) == wr4_a[1])
+                                rx_parity_err_a <= 1'b1;
                             rx_sample_cnt_a <= 6'd0;
                             rx_state_a      <= RX_STOP;
                         end
@@ -697,7 +727,7 @@ always @(posedge clk or negedge reset_n) begin
                     RX_STOP: begin
                         rx_sample_cnt_a <= rx_sample_cnt_a + 1'b1;
                         if (rx_sample_cnt_a == clk_mult_a) begin
-                            rx_framing_err_a <= ~rx_data_a;
+                            if (!rx_data_a) rx_framing_err_a <= 1'b1;
                             if (!rx_fifo_wfull_a) begin
                                 rx_fifo_wdata_a <= rx_shift_a >> (4'd8 - rx_char_bits_a);
                                 rx_fifo_wen_a   <= 1'b1;
@@ -780,7 +810,8 @@ always @(posedge clk or negedge reset_n) begin
                     RX_PARITY: begin
                         rx_sample_cnt_b <= rx_sample_cnt_b + 1'b1;
                         if (rx_sample_cnt_b == clk_mult_b) begin
-                            rx_parity_err_b <= (^rx_shift_b ^ rx_data_b) == wr4_b[1];
+                            if ((^rx_shift_b ^ rx_data_b) == wr4_b[1])
+                                rx_parity_err_b <= 1'b1;
                             rx_sample_cnt_b <= 6'd0;
                             rx_state_b      <= RX_STOP;
                         end
@@ -788,7 +819,7 @@ always @(posedge clk or negedge reset_n) begin
                     RX_STOP: begin
                         rx_sample_cnt_b <= rx_sample_cnt_b + 1'b1;
                         if (rx_sample_cnt_b == clk_mult_b) begin
-                            rx_framing_err_b <= ~rx_data_b;
+                            if (!rx_data_b) rx_framing_err_b <= 1'b1;
                             if (!rx_fifo_wfull_b) begin
                                 rx_fifo_wdata_b <= rx_shift_b >> (4'd8 - rx_char_bits_b);
                                 rx_fifo_wen_b   <= 1'b1;
@@ -857,29 +888,33 @@ end else begin : g_tx_4b
         .clk(clk), .rst_n(reset_n), .sclr(chreset_a_cmd),
         .wen(tx_fifo_wen_a && !tx_fifo_wfull_a), .wdata(data_in),
         .wfull(tx_fifo_wfull_a), .wempty(tx_fifo_wempty_a),
-        .ren(tx_fifo_ren_a), .rdata(tx_fifo_rdata_a), .rempty(tx_fifo_rempty_a)
+        .ren(tx_fifo_ren_a), .rdata(tx_fifo_rdata_a), .rempty(tx_fifo_rempty_a),
+        .rhigh(), .rlow()
     );
 
     scc_sync_fifo #(.DW(8), .AW(2)) u_tx_fifo_b (
         .clk(clk), .rst_n(reset_n), .sclr(chreset_b_cmd),
         .wen(tx_fifo_wen_b && !tx_fifo_wfull_b), .wdata(data_in),
         .wfull(tx_fifo_wfull_b), .wempty(tx_fifo_wempty_b),
-        .ren(tx_fifo_ren_b), .rdata(tx_fifo_rdata_b), .rempty(tx_fifo_rempty_b)
+        .ren(tx_fifo_ren_b), .rdata(tx_fifo_rdata_b), .rempty(tx_fifo_rempty_b),
+        .rhigh(), .rlow()
     );
 end endgenerate
 
-scc_sync_fifo #(.DW(8), .AW(2)) u_rx_fifo_a (
+scc_sync_fifo #(.DW(8), .AW(6)) u_rx_fifo_a (
     .clk(clk), .rst_n(reset_n), .sclr(chreset_a_cmd),
     .wen(rx_fifo_wen_a && !rx_fifo_wfull_a), .wdata(rx_fifo_wdata_a),
     .wfull(rx_fifo_wfull_a), .wempty(),
-    .ren(rx_fifo_ren_a), .rdata(rx_fifo_rdata_a), .rempty(rx_fifo_rempty_a)
+    .ren(rx_fifo_ren_a), .rdata(rx_fifo_rdata_a), .rempty(rx_fifo_rempty_a),
+    .rhigh(rx_fifo_rhigh_a), .rlow(rx_fifo_rlow_a)
 );
 
-scc_sync_fifo #(.DW(8), .AW(2)) u_rx_fifo_b (
+scc_sync_fifo #(.DW(8), .AW(6)) u_rx_fifo_b (
     .clk(clk), .rst_n(reset_n), .sclr(chreset_b_cmd),
     .wen(rx_fifo_wen_b && !rx_fifo_wfull_b), .wdata(rx_fifo_wdata_b),
     .wfull(rx_fifo_wfull_b), .wempty(),
-    .ren(rx_fifo_ren_b), .rdata(rx_fifo_rdata_b), .rempty(rx_fifo_rempty_b)
+    .ren(rx_fifo_ren_b), .rdata(rx_fifo_rdata_b), .rempty(rx_fifo_rempty_b),
+    .rhigh(rx_fifo_rhigh_b), .rlow(rx_fifo_rlow_b)
 );
 
 wire rx_avail_clk_a = ~rx_fifo_rempty_a;
@@ -895,47 +930,61 @@ assign dma_rx_req_a = (wr1_a[7:5] == 3'b111) && rx_avail_clk_a;
 assign dma_rx_req_b = (wr1_b[7:5] == 3'b111) && rx_avail_clk_b;
 
 //----------------------------------------------------------------------------
-// Auto-Enable deferred /RTS deassert
+// Auto-Enable deferred /RTS deassert & RX FIFO watermark backpressure
 //----------------------------------------------------------------------------
 always @(posedge clk or negedge reset_n) begin
     if (!reset_n) begin
-        rts_hold_a <= 1'b0;
-        rts_hold_b <= 1'b0;
+        rts_hold_a         <= 1'b0;
+        rts_hold_b         <= 1'b0;
+        rx_rts_throttled_a <= 1'b0;
+        rx_rts_throttled_b <= 1'b0;
     end else begin
         if (chreset_a_cmd)            rts_hold_a <= 1'b0;
         else if (wr5_a[1])            rts_hold_a <= 1'b1;
         else if (!auto_en_a)          rts_hold_a <= 1'b0;
         else if (tx_all_sent_a)       rts_hold_a <= 1'b0;
 
+        if (chreset_a_cmd || !auto_en_a || wr14_a[4] || rx_fifo_rlow_a)
+            rx_rts_throttled_a <= 1'b0;
+        else if (rx_fifo_rhigh_a)
+            rx_rts_throttled_a <= 1'b1;
+
         if (chreset_b_cmd)            rts_hold_b <= 1'b0;
         else if (wr5_b[1])            rts_hold_b <= 1'b1;
         else if (!auto_en_b)          rts_hold_b <= 1'b0;
         else if (tx_all_sent_b)       rts_hold_b <= 1'b0;
+
+        if (chreset_b_cmd || !auto_en_b || wr14_b[4] || rx_fifo_rlow_b)
+            rx_rts_throttled_b <= 1'b0;
+        else if (rx_fifo_rhigh_b)
+            rx_rts_throttled_b <= 1'b1;
     end
 end
 
 //----------------------------------------------------------------------------
 // Read Registers
 //----------------------------------------------------------------------------
+reg zc_latch_a, zc_latch_b;
+
 assign rr0_a = {
     break_a_s,
-    1'b0,                  // TX Underrun/EOM (SDLC)
+    (wr4_a[5:4] != 2'b10), // TX Underrun/EOM (1 in Async/Sync, SDLC-only clear)
     ~ctsa_sync[2],
     ~synca_sync[2],
     ~dcda_sync[2],
     tx_room_clk_a,
-    1'b0,                  // Zero Count
+    wr15_a[1] ? zc_latch_a : (brg_enabled_a && (brg_counter_a == 17'd0)),
     rx_avail_clk_a
 };
 
 assign rr0_b = {
     break_b_s,
-    1'b0,
+    (wr4_b[5:4] != 2'b10),
     ~ctsb_sync[2],
     ~syncb_sync[2],
     ~dcdb_sync[2],
     tx_room_clk_b,
-    1'b0,
+    wr15_b[1] ? zc_latch_b : (brg_enabled_b && (brg_counter_b == 17'd0)),
     rx_avail_clk_b
 };
 
@@ -957,21 +1006,25 @@ assign rr1_b = {
     tx_all_sent_b
 };
 
-wire status_high     = wr9_a[4];
-wire rx_int_enable_a = (wr1_a[4:3] == 2'b01) || (wr1_a[4:3] == 2'b10);
-wire rx_int_enable_b = (wr1_b[4:3] == 2'b01) || (wr1_b[4:3] == 2'b10);
+wire status_high      = wr9_a[4];
+wire spec_rx_a        = rx_overrun_a | rx_framing_err_a | (wr1_a[2] & rx_parity_err_a);
+wire spec_rx_b        = rx_overrun_b | rx_framing_err_b | (wr1_b[2] & rx_parity_err_b);
+wire rx_int_enable_a  = (wr1_a[4:3] == 2'b01) || (wr1_a[4:3] == 2'b10);
+wire rx_int_enable_b  = (wr1_b[4:3] == 2'b01) || (wr1_b[4:3] == 2'b10);
+wire rx_spec_active_a = spec_rx_a && (wr1_a[4:3] != 2'b00);
+wire rx_spec_active_b = spec_rx_b && (wr1_b[4:3] != 2'b00);
 
-wire rx_int_active_a  = rx_int_pend_a  & ~rx_fifo_rempty_a & rx_int_enable_a;
+wire rx_int_active_a  = (rx_int_pend_a  & ~rx_fifo_rempty_a & rx_int_enable_a) | rx_spec_active_a;
 wire tx_int_active_a  = tx_int_pend_a  & wr1_a[1];
 wire ext_int_active_a = ext_int_pend_a & wr1_a[0];
-wire rx_int_active_b  = rx_int_pend_b  & ~rx_fifo_rempty_b & rx_int_enable_b;
+wire rx_int_active_b  = (rx_int_pend_b  & ~rx_fifo_rempty_b & rx_int_enable_b) | rx_spec_active_b;
 wire tx_int_active_b  = tx_int_pend_b  & wr1_b[1];
 wire ext_int_active_b = ext_int_pend_b & wr1_b[0];
 
-wire [2:0] int_status = rx_int_active_a  ? 3'b110 :
+wire [2:0] int_status = rx_int_active_a  ? (rx_spec_active_a ? 3'b111 : 3'b110) :
                         tx_int_active_a  ? 3'b100 :
                         ext_int_active_a ? 3'b101 :
-                        rx_int_active_b  ? 3'b010 :
+                        rx_int_active_b  ? (rx_spec_active_b ? 3'b011 : 3'b010) :
                         tx_int_active_b  ? 3'b000 :
                         ext_int_active_b ? 3'b001 : 3'b011;
 
@@ -992,8 +1045,8 @@ assign rr3_a = (IP_DATASHEET != 0) ? {
 
 assign rr8_a  = rx_fifo_rdata_a;
 assign rr8_b  = rx_fifo_rdata_b;
-assign rr10_a = {6'b0, wr14_a[4] & tx_active_a, 1'b0};
-assign rr10_b = {6'b0, wr14_b[4] & tx_active_b, 1'b0};
+assign rr10_a = {3'b0, wr10_a[2] & tx_active_a, 2'b0, wr10_a[2], 1'b0};
+assign rr10_b = {3'b0, wr10_b[2] & tx_active_b, 2'b0, wr10_b[2], 1'b0};
 assign rr12_a = wr12_a;
 assign rr12_b = wr12_b;
 assign rr13_a = wr13_a;
@@ -1034,10 +1087,25 @@ end
 
 wire ext_int_set_a = (wr15_a[5] & (ctsa_sync[2] != cts_a_d)) |
                      (wr15_a[3] & (dcda_sync[2] != dcd_a_d)) |
-                     (wr15_a[7] & (break_a_s    != break_a_d));
+                     (wr15_a[7] & (break_a_s    != break_a_d)) |
+                     (wr15_a[1] & brg_zc_a_pulse);
 wire ext_int_set_b = (wr15_b[5] & (ctsb_sync[2] != cts_b_d)) |
                      (wr15_b[3] & (dcdb_sync[2] != dcd_b_d)) |
-                     (wr15_b[7] & (break_b_s    != break_b_d));
+                     (wr15_b[7] & (break_b_s    != break_b_d)) |
+                     (wr15_b[1] & brg_zc_b_pulse);
+
+always @(posedge clk or negedge reset_n) begin
+    if (!reset_n) begin
+        zc_latch_a <= 1'b0;
+        zc_latch_b <= 1'b0;
+    end else begin
+        if (chreset_a_cmd || reset_ext_int_cmd_a || !wr15_a[1]) zc_latch_a <= 1'b0;
+        else if (brg_zc_a_pulse)                                zc_latch_a <= 1'b1;
+
+        if (chreset_b_cmd || reset_ext_int_cmd_b || !wr15_b[1]) zc_latch_b <= 1'b0;
+        else if (brg_zc_b_pulse)                                zc_latch_b <= 1'b1;
+    end
+end
 
 wire rx_fifo_arrive_a = rx_fifo_rempty_a_d & ~rx_fifo_rempty_a;
 wire rx_fifo_arrive_b = rx_fifo_rempty_b_d & ~rx_fifo_rempty_b;
@@ -1064,12 +1132,12 @@ always @(posedge clk or negedge reset_n) begin
             rx_int_pend_b <= 1'b0;
 
         if (IP_DATASHEET != 0) begin
-            if (tx_byte_grab_a && wr1_a[1])
+            if (tx_byte_grab_a)
                 tx_int_pend_a <= 1'b1;
             else if (reset_tx_int_cmd_a || tx_fifo_wen_a)
                 tx_int_pend_a <= 1'b0;
 
-            if (tx_byte_grab_b && wr1_b[1])
+            if (tx_byte_grab_b)
                 tx_int_pend_b <= 1'b1;
             else if (reset_tx_int_cmd_b || tx_fifo_wen_b)
                 tx_int_pend_b <= 1'b0;
@@ -1254,34 +1322,115 @@ module scc_sync_fifo #(
     output wire          wempty,
     input  wire          ren,
     output wire [DW-1:0] rdata,
-    output wire          rempty
+    output wire          rempty,
+    output wire          rhigh,
+    output wire          rlow
 );
     localparam DEPTH = 1 << AW;
-    (* ramstyle = "MLAB, no_rw_check" *) reg [DW-1:0] mem [0:DEPTH-1];
-    reg [AW:0]   wbin, rbin;
 
-    wire do_write = wen && !wfull;
-    wire do_read  = ren && !rempty;
+    generate if (AW >= 5) begin : g_m10k
+        // Zero-bubble FWFT synchronous M10K FIFO (1 M10K block for 64..1024 B).
+        localparam [AW-1:0] MAX_RAM  = {AW{1'b1}};
+        localparam [AW-1:0] HIGH_RAM = {2'b10, {(AW-2){1'b1}}}; // 47 + head = 48
+        localparam [AW-1:0] LOW_RAM  = {2'b00, {(AW-2){1'b1}}}; // 15 + head = 16
 
-    always @(posedge clk or negedge rst_n) begin
-        if (!rst_n) begin
-            wbin <= {(AW+1){1'b0}};
-            rbin <= {(AW+1){1'b0}};
-        end else if (sclr) begin
-            wbin <= {(AW+1){1'b0}};
-            rbin <= {(AW+1){1'b0}};
-        end else begin
-            if (do_write) begin
-                mem[wbin[AW-1:0]] <= wdata;
-                wbin <= wbin + {{AW{1'b0}}, 1'b1};
-            end
-            if (do_read)
-                rbin <= rbin + {{AW{1'b0}}, 1'b1};
+        (* ramstyle = "M10K" *) reg [DW-1:0] mem [0:DEPTH-1];
+        reg [DW-1:0] mem_q;
+        reg [DW-1:0] head_reg, last_wdata;
+        reg [AW-1:0] wptr, rptr, ram_cnt;
+        reg          head_valid, bypass_q;
+
+        wire          do_write      = !sclr && wen && !wfull;
+        wire          do_read       = !sclr && ren && head_valid;
+        wire          write_to_head = do_write && (!head_valid || ((ram_cnt == {AW{1'b0}}) && do_read));
+        wire          do_write_ram  = do_write && !write_to_head;
+        wire          do_read_ram   = do_read && (ram_cnt != {AW{1'b0}});
+        wire [AW-1:0] ram_raddr     = sclr ? {AW{1'b0}} :
+                                      do_read_ram ? (rptr + {{(AW-1){1'b0}}, 1'b1}) : rptr;
+        wire [DW-1:0] ram_head      = bypass_q ? last_wdata : mem_q;
+
+        always @(posedge clk) begin
+            if (do_write_ram) mem[wptr] <= wdata;
+            mem_q <= mem[ram_raddr];
         end
-    end
 
-    assign rempty = (wbin == rbin);
-    assign wempty = (wbin == rbin);
-    assign wfull  = (wbin[AW-1:0] == rbin[AW-1:0]) && (wbin[AW] != rbin[AW]);
-    assign rdata  = mem[rbin[AW-1:0]];
+        always @(posedge clk or negedge rst_n) begin
+            if (!rst_n) begin
+                wptr       <= {AW{1'b0}};
+                rptr       <= {AW{1'b0}};
+                ram_cnt    <= {AW{1'b0}};
+                head_valid <= 1'b0;
+                head_reg   <= {DW{1'b0}};
+                last_wdata <= {DW{1'b0}};
+                bypass_q   <= 1'b0;
+            end else if (sclr) begin
+                wptr       <= {AW{1'b0}};
+                rptr       <= {AW{1'b0}};
+                ram_cnt    <= {AW{1'b0}};
+                head_valid <= 1'b0;
+                bypass_q   <= 1'b0;
+            end else begin
+                bypass_q <= do_write_ram && (wptr == ram_raddr);
+                if (do_write_ram) begin
+                    last_wdata <= wdata;
+                    wptr       <= wptr + {{(AW-1){1'b0}}, 1'b1};
+                end
+                if (do_read_ram)
+                    rptr <= rptr + {{(AW-1){1'b0}}, 1'b1};
+
+                case ({do_write_ram, do_read_ram})
+                    2'b10: ram_cnt <= ram_cnt + {{(AW-1){1'b0}}, 1'b1};
+                    2'b01: ram_cnt <= ram_cnt - {{(AW-1){1'b0}}, 1'b1};
+                    default: ;
+                endcase
+
+                if (write_to_head) begin
+                    head_reg   <= wdata;
+                    head_valid <= 1'b1;
+                end else if (do_read_ram) begin
+                    head_reg   <= ram_head;
+                    head_valid <= 1'b1;
+                end else if (do_read) begin
+                    head_valid <= 1'b0;
+                end
+            end
+        end
+
+        assign rempty = ~head_valid;
+        assign wempty = ~head_valid;
+        assign wfull  = head_valid && (ram_cnt == MAX_RAM);
+        assign rdata  = head_reg;
+        assign rhigh  = head_valid && (ram_cnt >= HIGH_RAM);
+        assign rlow   = !head_valid || (ram_cnt <= LOW_RAM);
+    end else begin : g_logic
+        (* ramstyle = "logic" *) reg [DW-1:0] mem [0:DEPTH-1];
+        reg [AW:0]   wbin, rbin;
+
+        wire do_write = wen && !wfull;
+        wire do_read  = ren && !rempty;
+
+        always @(posedge clk or negedge rst_n) begin
+            if (!rst_n) begin
+                wbin <= {(AW+1){1'b0}};
+                rbin <= {(AW+1){1'b0}};
+            end else if (sclr) begin
+                wbin <= {(AW+1){1'b0}};
+                rbin <= {(AW+1){1'b0}};
+            end else begin
+                if (do_write) begin
+                    mem[wbin[AW-1:0]] <= wdata;
+                    wbin <= wbin + {{AW{1'b0}}, 1'b1};
+                end
+                if (do_read)
+                    rbin <= rbin + {{AW{1'b0}}, 1'b1};
+            end
+        end
+
+        assign rempty = (wbin == rbin);
+        assign wempty = (wbin == rbin);
+        assign wfull  = (wbin[AW-1:0] == rbin[AW-1:0]) && (wbin[AW] != rbin[AW]);
+        assign rdata  = mem[rbin[AW-1:0]];
+        assign rhigh  = wfull;
+        assign rlow   = rempty;
+    end endgenerate
 endmodule

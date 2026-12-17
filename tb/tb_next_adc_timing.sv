@@ -5,11 +5,9 @@ module tb_next_adc_timing;
 reg clk=0,reset=1;
 always #17.857143 clk=~clk;
 wire [3:0] bus;
-wire [11:0] raw;
-wire sync;
-ltc2308 #(.NUM_CH(1),.ADC_RATE(64096),.CLK_RATE(28000000),
- .SCK_DIV(2),.CONV_WAIT_NS(2000),.LONG_CONVST(1)) dut(
- .clk(clk),.reset(reset),.ADC_BUS(bus),.dout(raw),.dout_sync(sync));
+wire [11:0] raw = dut.raw;
+next_audio_adc #(.CLK_REAL_HZ(28000000)) dut(
+ .clk(clk),.reset(reset),.boost(2'b00),.ADC_BUS(bus),.audio_in(),.audio_in_wb());
 // 18 ns root-clock-referenced Tco/Tsu + 2 ns board in each direction.
 // The model uses ideal local clocks; each delay represents the corresponding
 // effective I/O requirement INCLUDING the clock insertion term from TimeQuest.

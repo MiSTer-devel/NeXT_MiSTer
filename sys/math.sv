@@ -59,23 +59,20 @@ module sys_umul
 );
 
 reg run;
+reg [NB_MUL1-1:0] a_r;
+reg [NB_MUL2-1:0] b_r;
+(* multstyle = "dsp" *) wire [NB_MUL1+NB_MUL2-1:0] prod = a_r * b_r;
 assign busy = run;
 
 always @(posedge clk) begin
-	reg [NB_MUL1+NB_MUL2-1:0] add;
-	reg [NB_MUL2-1:0] map;
-
 	if (start) begin
-		run    <= 1;
-		result <= 0;
-		add    <= mul1;
-		map    <= mul2;
+		run <= 1'b1;
+		a_r <= mul1;
+		b_r <= mul2;
 	end
 	else if (run) begin
-		if(!map)   run <= 0;
-		if(map[0]) result <= result + add;
-		add <= add << 1;
-		map <= map >> 1;
+		result <= prod;
+		run    <= 1'b0;
 	end
 end
 

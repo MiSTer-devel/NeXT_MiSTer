@@ -29,11 +29,12 @@ next_snd_in #(.CLK_REAL_HZ(1000000)) dut(
  .m_req(req),.m_we(mem_we),.m_addr(ma),.m_be(mb),.m_din(md),.m_ack(ack),.m_err(err));
 next_kms_snd #(.CLK_HZ(1000000)) control(
  .clk(clk),.reset(reset),.ps2_key(11'd0),.ps2_mouse(25'd0),.swap_cmd_alt(1'b0),
+ .osd_power(1'b0),.osd_nmi(1'b0),
  .sel_kms(kms),.sel_csr(1'b0),.sel_sptr(1'b0),.sel_ptr(1'b0),.sel_ini(1'b0),
  .addr(addr[3:0]),.we(we),.be(be),.wdata(wd),.rdata(krd),
  .m_req(),.m_we(),.m_addr(),.m_be(),.m_din(),.m_dout(32'd0),.m_ack(1'b0),.m_err(1'b0),
  .sndin_active(active),.sndin_clear(clear_status),.sndin_request(request_status),.sndin_overrun(overrun),
- .int_snd_ovrun(ovirq),.int_snd_out_dma(),.int_keymouse(),.int_nmi(),.int_power(),.audio_l(),.audio_r());
+ .int_snd_ovrun(ovirq),.int_snd_out_dma(),.int_keymouse(),.int_nmi(),.int_power(),.soft_reset(),.audio_l(),.audio_r());
 reg [31:0] ram[0:4095];
 integer writes=0,delay_count=0;
 always @(posedge clk) begin
@@ -89,6 +90,7 @@ reg [29:0] held_addr;
 initial begin
  for(i=0;i<4096;i=i+1)ram[i]=32'h12345678;
  repeat(10)@(negedge clk);reset=0;
+ wr(15'he002,16'h0200,2); // KMS_ENABLE = 1
  // The failed kernel had a 128-byte input descriptor and needed a
  // nonzero CSR even after KMS disabled the codec for dma_abort.
  arm(32'h04002000,32'h04002080);

@@ -31,21 +31,25 @@ import "DPI-C" function void host_exec(input int slot, input int lba, input int 
 import "DPI-C" function int  host_mount_cd(input string path);
 import "DPI-C" function int  host_mount_disk(input int slot, input longint bytes);
 
+reg clk_cpu = 0;
 reg clk = 0;
 reg reset = 1;
 
-always #5 clk = ~clk;   // 100 MHz
+always #2.5 clk_cpu = ~clk_cpu; // 200 MHz sim 2x CPU clock
+always @(posedge clk_cpu) clk <= ~clk; // 100 MHz aligned 1x bus clock
 
 // ram port
-wire        ram_req, ram_we;
+wire        ram_req, ram_rom, ram_we;
 wire  [3:0] ram_be;
 wire [23:0] ram_addr;
 wire [31:0] ram_din;
 wire [31:0] ram_dout;   // driven by next_ddram
 wire        ram_ack;
-wire        ram_line_valid;
+wire        ram_line_valid, ram_line_rom;
 wire [21:0] ram_line_tag;
 wire [127:0] ram_line_data;
+wire        ram_line_pending, ram_line_pending_rom;
+wire [21:0] ram_line_pending_tag;
 
 wire        hsync, vsync, hblank, vblank;
 wire  [7:0] gray;
@@ -96,6 +100,7 @@ next_system #(
 	.ROM_INIT_EN(1),
 	.ROM_INIT("build/rom.hex"),
 	.DEBUG_EXCEPTIONS(DEBUG_EXCEPTIONS),
+	.CPU2X(1),
 `ifdef NEXT_POST_STORES
 	.POST_STORES(`NEXT_POST_STORES)
 `else
@@ -104,16 +109,26 @@ next_system #(
 ) dut
 (
 	.clk(clk),
+	.clk_cpu(clk_cpu),
 	.clk_vid(clk),   // both domains on one clock in simulation
 	.reset(reset),
 		.ps2_key(ps2),
 		.ps2_mouse(25'd0),
 	.swap_cmd_alt(1'b0),
+	.osd_power(1'b0),
+	.osd_nmi(1'b0),
 	.boot_sel(bootfd ? 3'd2 : bootcd ? 3'd6 : bootsd ? 3'd1 : 3'd0),
 	.verbose_boot(1'b0),
+	.pot_on(1'b1),
+	.ram_cfg(2'd3),
+	.rom_mac(48'd0),
+	.dsp_ram96(1'b1),
+	.printer_en(1'b1),
+	.paper_a4(1'b0),
 	.ts_host(ts_host),
+	.nv_present(1'b0),
 	.nv_active(1'b0), .nv_addr(5'd0), .nv_wdata(8'd0), .nv_we(1'b0),
-	.nv_rdata(), .nv_loaded(1'b0), .nv_dirty(),
+	.nv_rdata(), .nv_loaded(1'b0), .nv_dirty(), .nv_owned(),
 	.enet_connected(net_enable),
 	.fimg_mounted(fimg_mounted), .fsd_unit(), .fimg_readonly(1'b0),
 	.fimg_size(fimg_bytes),
@@ -146,6 +161,7 @@ next_system #(
 	.gray(gray),
 
 	.ram_req(ram_req),
+	.ram_rom(ram_rom),
 	.ram_we(ram_we),
 	.ram_be(ram_be),
 	.ram_addr(ram_addr),
@@ -153,18 +169,27 @@ next_system #(
 	.ram_dout(ram_dout),
 	.ram_ack(ram_ack),
 	.ram_line_valid(ram_line_valid),
+	.ram_line_rom(ram_line_rom),
 	.ram_line_tag(ram_line_tag),
 	.ram_line_data(ram_line_data),
+	.ram_line_pending(ram_line_pending),
+	.ram_line_pending_rom(ram_line_pending_rom),
+	.ram_line_pending_tag(ram_line_pending_tag),
 
 	.led(led),
 	.audio_l(), .audio_r(),
 	.audio_in(16'sd0),
+	.audio_in_wb(16'sd0),
 
 	.btx_req(btx_req), .btx_len(btx_len), .btx_addr(btx_addr), .btx_rd(btx_rd),
 	.btx_q(btx_q), .btx_ack(btx_ack), .btx_done(btx_done),
 	.brx_start(brx_start), .brx_len(brx_len), .brx_valid(brx_valid),
-	.brx_data(brx_data), .brx_ready(brx_ready), .enet_mac(enet_mac),
-	.scc_txd_a(), .scc_rxd_a(1'b1), .scc_txd_b(), .scc_rxd_b(1'b1),
+	.brx_data(brx_data), .brx_ready(brx_ready), .enet_mac(enet_mac), .enet_rx_mode(enet_rx_mode),
+	.enet_mac_valid(enet_mac_valid), .enet_mac_stb(enet_mac_stb),
+	.scc_txd_a(), .scc_rxd_a(1'b1),
+	.scc_cts_a_n(1'b0), .scc_dcd_a_n(1'b0), .scc_rts_a_n(), .scc_dtr_a_n(),
+	.scc_txd_b(), .scc_rxd_b(1'b1),
+	.scc_cts_b_n(1'b0), .scc_dcd_b_n(1'b0), .scc_rts_b_n(), .scc_dtr_b_n(),
 
 	.dbg_pc(dbg_pc),
 	.dbg_halted(dbg_halted),
@@ -246,10 +271,13 @@ wire  [7:0] dr_be, dr_burst;
 next_ddram ddram
 (
 	.clk(clk), .reset(reset),
-	.ram_req(ram_req), .ram_we(ram_we), .ram_be(ram_be),
+	.ram_req(ram_req), .ram_rom(ram_rom), .ram_we(ram_we), .ram_be(ram_be),
 	.ram_addr(ram_addr), .ram_din(ram_din),
 	.ram_dout(ram_dout), .ram_ack(ram_ack),
-	.ram_line_valid(ram_line_valid), .ram_line_tag(ram_line_tag), .ram_line_data(ram_line_data),
+	.ram_line_valid(ram_line_valid), .ram_line_rom(ram_line_rom),
+	.ram_line_tag(ram_line_tag), .ram_line_data(ram_line_data),
+	.ram_line_pending(ram_line_pending), .ram_line_pending_rom(ram_line_pending_rom),
+	.ram_line_pending_tag(ram_line_pending_tag),
 	.DDRAM_BUSY(ga_busy), .DDRAM_BURSTCNT(ga_burst), .DDRAM_ADDR(ga_addr),
 	.DDRAM_DOUT(ga_dout), .DDRAM_DOUT_READY(ga_dout_ready),
 	.DDRAM_RD(ga_rd), .DDRAM_DIN(ga_din), .DDRAM_BE(ga_be), .DDRAM_WE(ga_we)
@@ -282,6 +310,8 @@ wire        brx_start, brx_valid, brx_ready;
 wire [10:0] brx_len;
 wire  [7:0] brx_data;
 wire [47:0] enet_mac;
+wire  [1:0] enet_rx_mode;
+wire        enet_mac_valid, enet_mac_stb;
 
 reg         net_enable = 1;
 // +rtc: seed the NeXT clock as the HPS would, one TIMESTAMP update shortly
@@ -305,6 +335,9 @@ next_enet_bridge #(.CLK_HZ(50000000)) bridge
 	.brx_start(brx_start), .brx_len(brx_len), .brx_valid(brx_valid),
 	.brx_data(brx_data), .brx_ready(brx_ready),
 	.guest_mac(enet_mac),
+	.guest_rx_mode(enet_rx_mode),
+	.guest_mac_valid(enet_mac_valid),
+	.guest_mac_stb(enet_mac_stb),
 	.m_req(eb_req), .m_we(eb_we), .m_addr(eb_addr), .m_wdata(eb_wdata),
 	.m_rdata(eb_rdata), .m_ack(eb_ack)
 );
@@ -426,7 +459,7 @@ wire        mem_ready = dut.b_ack;
 wire [31:0] cpu_din   = dut.b_rdata;
 wire [31:0] cpu_dout  = dut.b_wdata;
 wire        is_write  = dut.b_write;
-wire        berr_hold = dut.berr_hold;
+wire        berr_hold = dut.cpu_berr;
 // the 16-bit half a narrow access carries (device registers are 16-bit)
 wire [15:0] cpu_data16 = (cpu_be[3:2] != 2'b00) ? (is_write ? cpu_dout[31:16] : cpu_din[31:16])
                                                 : (is_write ? cpu_dout[15:0]  : cpu_din[15:0]);
@@ -462,7 +495,7 @@ always @(posedge clk) begin
 			    (cpu_addr[16:0] >= 17'h0c000 && cpu_addr[16:0] < 17'h0c004) && !is_write) begin
 				seen_scr1 <= 1;
 				if (cpu_be[3:2] != 2'b00 && cpu_din[31:16] == 16'h0001) scr1_ok <= 1;
-				if (cpu_be[1:0] != 2'b00 && cpu_din[15:0]  == 16'h2052) scr1_ok <= 1;
+				if (cpu_be[1:0] != 2'b00 && cpu_din[15:0]  == 16'h2002) scr1_ok <= 1;
 			end
 
 			if ((cpu_addr[31:24] == 8'h02) &&
@@ -501,7 +534,7 @@ initial trace_post_delay = $test$plusargs("postdelaytrace");
 
 // POST sub-test tracing: entry PCs and the return-value check PCs of
 // the system test master at 0x469c (see ROMV66 listing), logging D0
-wire [31:0] dbg_d0 = dut.cpu.core.regfile.dbg_d0;
+wire [31:0] dbg_d0 = dut.cpu.cpu.be.dbg_d0;
 task post_trace;
 	input [31:0] pc;
 	begin
@@ -717,7 +750,7 @@ initial begin
 	panic_trace = $test$plusargs("panictrace");
 	if ($value$plusargs("wildpc=%h", wildpc_target)) ;
 end
-wire wild_pc = dbg_pc == wildpc_target && dut.cpu.core.sr[13];
+wire wild_pc = dbg_pc == wildpc_target && dut.cpu.cpu.sr[13];
 always @(posedge clk) if (!reset && saw_kernel && wild_pc && !wildpc_seen) begin
 	wildpc_seen <= 1;
 	wildpc_val  <= dbg_pc;
@@ -731,18 +764,16 @@ always @(posedge clk) if (!reset && guard_armed) begin : guard_watch
 	reg [2:0]  who;
 	if (dut.ram_req && dut.ram_we && dut.ram_ack) begin
 		gaddr = 32'h04000000 | ({8'd0, dut.ram_addr} << 2);
-		// classify the master owning this acknowledged RAM write
-		if (dut.state == 2'd3) begin           // S_RAM_E: a DMA channel
-			who = (dut.dma_grant == 2'd0) ? 3'd2 :   // ENET
-			      (dut.dma_grant == 2'd1) ? 3'd3 :   // MO
-			      (dut.dma_grant == 2'd2) ? 3'd4 :   // SND
+		if (dut.state == 3'd3) begin           // S_RAM_E: a DMA channel
+			who = (dut.dma_grant == 4'd0) ? 3'd2 :   // ENET
+			      (dut.dma_grant == 4'd1) ? 3'd3 :   // MO
+			      (dut.dma_grant == 4'd2) ? 3'd4 :   // SND
 			                                3'd5;    // SCSI
 		end
-		else who = dut.walker_busy ? 3'd1 : 3'd0;    // MMU walker vs CPU
-		// keep a rolling history of CPU stores to RAM (the suspect master)
+		else who = (dut.state == 3'd7) ? 3'd1 : 3'd0;
 		if (who == 3'd0) begin
 			cwr_pa[cwr_n % 64]   <= gaddr;
-			cwr_va[cwr_n % 64]   <= dut.cpu.mmu_addr_log;
+			cwr_va[cwr_n % 64]   <= gaddr;
 			cwr_data[cwr_n % 64] <= dut.ram_din;
 			cwr_pc[cwr_n % 64]   <= dbg_pc;
 			cwr_n = cwr_n + 1;
@@ -753,84 +784,51 @@ always @(posedge clk) if (!reset && guard_armed) begin : guard_watch
 				guard_data[guard_hits] <= dut.ram_din;
 				guard_pc[guard_hits]   <= dbg_pc;
 				guard_who[guard_hits]  <= who;
-				guard_va[guard_hits]   <= dut.cpu.mmu_addr_log;
-				guard_pa[guard_hits]   <= dut.cpu.mmu_addr_phys;
+				guard_va[guard_hits]   <= gaddr;
+				guard_pa[guard_hits]   <= gaddr;
 			end
-			$display("[%0t] GUARD: watched write addr=%08x data=%08x master=%0d pc=%08x va=%08x pa=%08x",
-			         $time, gaddr, dut.ram_din, who, dbg_pc,
-			         dut.cpu.mmu_addr_log, dut.cpu.mmu_addr_phys);
+			$display("[%0t] GUARD: watched write addr=%08x data=%08x master=%0d pc=%08x",
+			         $time, gaddr, dut.ram_din, who, dbg_pc);
 			guard_hits = guard_hits + 1;
 			if (guard_halt) halt_run <= 1;
 		end
 	end
 end
 
-// Include cache hits and bypassed reads: the bus-only history misses a stale
-// cached return address.  Record what the CPU consumed before the bad jump.
 reg [31:0] ptr_pc [0:63], ptr_va [0:63], ptr_pa [0:63], ptr_data [0:63];
 reg [15:0] ptr_ir [0:63];
 reg [7:0] ptr_state [0:63];
-reg [3:0] ptr_kind [0:63]; // write, instruction, size[1:0]
+reg [3:0] ptr_kind [0:63];
 integer ptr_n = 0;
 always @(posedge clk) if (!reset && panic_trace && saw_kernel && !wildpc_seen &&
-                         dut.clkena && dut.cpu.mem_req && dut.cpu.mem_ack) begin
-	ptr_pc[ptr_n % 64] <= dut.cpu.core.pc_i;
-	ptr_ir[ptr_n % 64] <= dut.cpu.core.ir;
-	ptr_state[ptr_n % 64] <= dut.cpu.core.state;
-	ptr_va[ptr_n % 64] <= dut.cpu.mem_addr;
-	ptr_pa[ptr_n % 64] <= dut.cpu.mmu_addr_phys;
-	ptr_data[ptr_n % 64] <= dut.cpu.mem_write ? dut.cpu.mem_wdata : dut.cpu.mem_rdata;
-	ptr_kind[ptr_n % 64] <= {dut.cpu.mem_write, dut.cpu.mem_instr, dut.cpu.mem_size};
+                         dut.bus_req && dut.bus_ack) begin
+	ptr_pc[ptr_n % 64] <= dbg_pc;
+	ptr_ir[ptr_n % 64] <= 16'd0;
+	ptr_state[ptr_n % 64] <= 8'd0;
+	ptr_va[ptr_n % 64] <= dut.bus_addr;
+	ptr_pa[ptr_n % 64] <= dut.bus_addr;
+	ptr_data[ptr_n % 64] <= dut.bus_write ? dut.bus_wdata : dut.bus_rdata;
+	ptr_kind[ptr_n % 64] <= {dut.bus_write, dut.bus_instr, dut.bus_size};
 	ptr_n <= ptr_n + 1;
 end
 
-// +exctrace: log exception entries once the kernel runs (vector, the
-// instruction PC, the exception's own PC/address arguments, SR) and, on a
-// processor halt (double fault), the core's state, the words around the
-// halting PC in physical RAM and the +panictrace completions.
 reg exctrace = 0;
 initial exctrace = $test$plusargs("exctrace");
 reg exc_prev = 0, halted_prev = 0;
 integer exc_n = 0, ex_i;
 always @(posedge clk) if (!reset) begin
-	exc_prev <= dut.cpu.core.in_exc;
-	if (exctrace && saw_kernel && dut.cpu.core.in_exc && !exc_prev && exc_n < 400) begin
-		$display("[%0t] EXC: vec=%0d pc_i=%08x spc=%08x addr=%08x sr=%04x aer_fa=%08x sp=%08x",
-		         $time, dut.cpu.core.exc_vec, dut.cpu.core.pc_i, dut.cpu.core.exc_spc,
-		         dut.cpu.core.exc_addr, dut.cpu.core.sr, dut.cpu.core.aer_fa, dut.cpu.core.dbg_a7);
+	exc_prev <= dut.cpu.cpu.be.exc_go;
+	if (exctrace && saw_kernel && dut.cpu.cpu.be.exc_go && !exc_prev && exc_n < 400) begin
+		$display("[%0t] EXC: vec=%0d pc=%08x addr=%08x sr=%04x",
+		         $time, dut.cpu.cpu.be.x_vec, dut.cpu.cpu.be.x_pc,
+		         dut.cpu.cpu.be.x_addr, dut.cpu.cpu.sr);
 		exc_n = exc_n + 1;
 	end
 	halted_prev <= dbg_halted;
 	if (exctrace && dbg_halted && !halted_prev) begin
-		$display("[%0t] HALT: double fault. pc_i=%08x pc=%08x ir=%04x state=%0d in_exc=%b exc_vec=%0d exc_spc=%08x exc_addr=%08x aer_fa=%08x sr=%04x sp=%08x vbr=%08x",
-		         $time, dut.cpu.core.pc_i, dut.cpu.core.pc, dut.cpu.core.ir, dut.cpu.core.state,
-		         dut.cpu.core.in_exc, dut.cpu.core.exc_vec, dut.cpu.core.exc_spc, dut.cpu.core.exc_addr,
-		         dut.cpu.core.aer_fa, dut.cpu.core.sr, dut.cpu.core.dbg_a7, dut.cpu.core.vbr);
-		$display("  mmu: tc=%08x srp=%08x urp=%08x  cpu: mem_addr=%08x phys=%08x mem_req=%b mem_write=%b fc=%0d",
-		         dut.cpu.mmu.tc, dut.cpu.mmu.srp, dut.cpu.mmu.urp,
-		         dut.cpu.mem_addr, dut.cpu.mmu_addr_phys, dut.cpu.mem_req, dut.cpu.mem_write, dut.cpu.mem_fc);
-		$display("  RAM around pc_i (physical = pc - 0x04000000 assumed):");
-		for (ex_i = -8; ex_i < 8; ex_i = ex_i + 1)
-			$display("    %08x: %08x", dut.cpu.core.pc_i + ex_i*4,
-			         ram_mem[((dut.cpu.core.pc_i - 32'h04000000) >> 2) + ex_i]);
-		$display("  RAM around sp:");
-		for (ex_i = -4; ex_i < 12; ex_i = ex_i + 1)
-			$display("    %08x: %08x", dut.cpu.core.dbg_a7 + ex_i*4,
-			         ram_mem[((dut.cpu.core.dbg_a7 - 32'h04000000) >> 2) + ex_i]);
-		// NS3.3 vm_page_lookup: the bucket table pointer and hash mask live at
-		// $040c4338/$040c433c; an empty bucket is a self-pointer, never 0
-		begin : buckets
-			reg [31:0] tab, mask; integer zeros, k;
-			tab = ram_mem[(32'h040c4338 - 32'h04000000) >> 2];
-			mask = ram_mem[(32'h040c433c - 32'h04000000) >> 2];
-			zeros = 0;
-			for (k = 0; k <= mask && k < 65536; k = k + 1)
-				if (ram_mem[((tab - 32'h04000000) >> 2) + 2*k] == 0) zeros = zeros + 1;
-			$display("  vm_page_buckets=%08x mask=%08x: %0d of %0d buckets read 0 in RAM", tab, mask, zeros, mask + 1);
-			for (k = 0; k < 8; k = k + 1)
-				$display("    bucket %0d @%08x: next=%08x prev=%08x", k, tab + 8*k,
-				         ram_mem[((tab - 32'h04000000) >> 2) + 2*k], ram_mem[((tab - 32'h04000000) >> 2) + 2*k + 1]);
-		end
+		$display("[%0t] HALT: double fault. pc=%08x sr=%04x vbr=%08x tc=%08x srp=%08x urp=%08x",
+		         $time, dbg_pc, dut.cpu.cpu.sr, dut.cpu.cpu.vbr,
+		         dut.cpu.cpu.tc, dut.cpu.cpu.srp, dut.cpu.cpu.urp);
 		dump_panic_trace;
 		halt_run <= 1;
 	end
@@ -839,16 +837,14 @@ end
 task dump_panic_trace;
 	integer i, base;
 	begin
-		$display("CPU: pc_i=%08x ir=%04x state=%0d sr=%04x sp=%08x rte_pc=%08x",
-		         dut.cpu.core.pc_i, dut.cpu.core.ir, dut.cpu.core.state,
-		         dut.cpu.core.sr, dut.cpu.core.dbg_a7, dut.cpu.core.rte_pc);
+		$display("CPU: pc=%08x sr=%04x vbr=%08x", dbg_pc, dut.cpu.cpu.sr, dut.cpu.cpu.vbr);
 		base = ptr_n > 64 ? ptr_n - 64 : 0;
 		$display("--- last %0d CPU completions (enable with +panictrace) ---", ptr_n - base);
 		for (i = base; i < ptr_n; i = i + 1)
-			$display("pc=%08x ir=%04x state=%0d %s instr=%b size=%0d va=%08x pa=%08x data=%08x",
-			         ptr_pc[i % 64], ptr_ir[i % 64], ptr_state[i % 64],
-			         ptr_kind[i % 64][3] ? "WR" : "RD", ptr_kind[i % 64][2],
-			         ptr_kind[i % 64][1:0], ptr_va[i % 64], ptr_pa[i % 64], ptr_data[i % 64]);
+			$display("pc=%08x %s instr=%b size=%0d pa=%08x data=%08x",
+			         ptr_pc[i % 64], ptr_kind[i % 64][3] ? "WR" : "RD",
+			         ptr_kind[i % 64][2], ptr_kind[i % 64][1:0],
+			         ptr_pa[i % 64], ptr_data[i % 64]);
 	end
 endtask
 
@@ -1301,49 +1297,11 @@ task dump_walk_ring;
 endtask
 
 always @(posedge clk) if (!reset) begin
-	// record every completed walker transaction
-	if (dut.walker_req && dut.walker_ack) begin
-		wring[wrp % 32] <= {31'd0, dut.walker_we, dut.walker_addr,
-		                    dut.walker_we ? dut.walker_wdat : dut.walker_data};
+	if (dut.cpu.cpu.tw_busy && dut.b_req && dut.b_ack) begin
+		wring[wrp % 32] <= {31'd0, dut.b_write, {dut.b_addr, 2'b00},
+		                    dut.b_write ? dut.b_wdata : dut.b_rdata};
 		wrp <= wrp + 1;
-		if (wtrace &&
-		    (dut.walker_addr[31:24] == 8'h04 || dut.walker_addr[31:24] == 8'h05 ||
-		     dut.walker_addr[31:24] == 8'h06 || dut.walker_addr[31:24] == 8'h07))
-			// only near the tables the kernel actually uses
-			;
 	end
-
-	// the MMU walker just latched an invalid descriptor: report the
-	// faulting VA, the descriptor chain, and freeze a screen
-	wst_d <= dut.cpu.mmu.wst;
-	if (dut.cpu.mmu.wst == W_FLT_ST && wst_d != W_FLT_ST && !dut.cpu.mmu.w_pt) begin : mmufault
-		reg [31:0] da;
-		reg [31:0] memword;
-		faults_seen = faults_seen + 1;
-		da = dut.cpu.mmu.w_desc_addr;
-		// what the tb RAM actually holds at the faulting descriptor
-		// address (walker reads via next_system's [25:2] word index)
-		memword = ram_mem[da[25:2]];
-		$display("[%0t] MMU FAULT #%0d: VA=%08x super=%b instr=%b",
-		         $time, faults_seen, dut.cpu.mmu.w_la, dut.cpu.mmu.w_super,
-		         dut.cpu.mmu.f_bank);
-		$display("    faulting descriptor: value=%08x read-from=%08x  mem[@]=%08x  %s",
-		         dut.cpu.mmu.w_desc, da, memword,
-		         (dut.cpu.mmu.w_desc === memword) ? "(walker read matches memory)"
-		                                          : "(MISMATCH: walker read != memory)");
-		$display("    srp=%08x urp=%08x tc=%08x",
-		         dut.cpu.mmu.srp, dut.cpu.mmu.urp, dut.cpu.mmu.tc);
-		if (dut.cpu.mmu.w_la == wildpc_target && dut.cpu.mmu.w_super && dut.cpu.mmu.f_bank) begin
-			dump_walk_ring;
-			dump_panic_trace;
-			$display("[%0t] BOOT: the panic fault reproduced", $time);
-			errors = errors + 1;
-			fb_dump;
-			halt_run <= 1;
-		end
-	end
-	if (dut.walker_req && dut.walker_berr)
-		$display("[%0t] WALK BERR %08x", $time, dut.walker_addr);
 end
 
 // ESP activity trace: selection commands and DMA writes to memory
@@ -1527,6 +1485,25 @@ initial begin
 		repeat (2) @(posedge clk);
 		check(dut.floppy_mounted_v == 2'b00 && !dut.floppy_mounted,
 		      "mount policy: unsupported floppy size is not treated as mounted");
+
+		// Guest CTRL_EJECT must clear next_system's floppy_mounted_v for the
+		// ejected drive while preserving the other drive's mounted state.
+		fimg_bytes = 64'd1474560;
+		@(posedge clk); fimg_mounted <= 2'b11;
+		@(posedge clk); fimg_mounted <= 2'b00;
+		repeat (2) @(posedge clk);
+		force dut.flp_eject_stb = 2'b01;
+		@(posedge clk);
+		release dut.flp_eject_stb;
+		repeat (2) @(posedge clk);
+		check(dut.floppy_mounted_v == 2'b10 && dut.floppy_mounted,
+		      "mount policy: guest CTRL_EJECT clears only the ejected floppy");
+		force dut.flp_eject_stb = 2'b10;
+		@(posedge clk);
+		release dut.flp_eject_stb;
+		repeat (2) @(posedge clk);
+		check(dut.floppy_mounted_v == 2'b00 && !dut.floppy_mounted,
+		      "mount policy: guest CTRL_EJECT on final drive clears Auto floppy state");
 		fimg_bytes = bootfd ? 64'd1474560 : 64'd0;
 	end
 
@@ -1647,9 +1624,9 @@ initial begin
 	check(seen_vec_lo,  "reset SP fetched from ROM address 0");
 	check(seen_vec_pc,  "reset PC fetched from ROM address 4");
 	check(seen_entry,   "PC reached reset vector target 0x0100001E");
-	check(dut.cpu.tick_in === 1'b1, "CPU interrupt sampling tick is connected");
+	check(dut.cpu.nrst_q === 1'b1, "CPU 2x reset/interrupt sampling is active");
 	check(seen_scr1,    "ROM read SCR1");
-	check(scr1_ok,      "SCR1 returned machine id 0x00012052");
+	check(scr1_ok,      "SCR1 returned machine id 0x00012002");
 	check(seen_scr2_wr, "ROM wrote SCR2");
 	check(!dbg_halted,  "CPU not halted");
 

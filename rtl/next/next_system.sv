@@ -70,23 +70,35 @@ module next_system #(
 	parameter ROM_INIT    = "rom.hex",
 	parameter DEBUG_EXCEPTIONS = 0,
 	parameter POST_STORES = 0,
+	parameter CPU2X       = 0,
+	parameter ROM_IN_DDR  = 0,
 	// 0 leaves the sound input (the codec input DMA channel and its
 	// registers) out of the build: ~340 ALMs here plus the ADC in the emu
 	// top.  The registers then read as zero and the channel never runs.
 	parameter SND_IN_EN = 1
 )
 (
-	input         clk,            // system clock: CPU, devices, RAM
+	input         clk,            // system clock: devices, bus, RAM (28 MHz)
+	input         clk_cpu,        // processor clock: 2 x clk when CPU2X=1 (56 MHz)
 	input  [10:0] ps2_key,       // MiSTer keyboard events (to the KMS)
 	input  [24:0] ps2_mouse,     // MiSTer mouse packet (to the KMS)
 	input         swap_cmd_alt,  // 1 = Alt is NeXT Command, Win is NeXT Alt
+	input         osd_power,     // OSD Power key
+	input         osd_nmi,       // OSD NMI (monitor)
 
-	// boot device menu (to the NVRAM boot command, see next_scr)
+	// boot device & SIMM configuration (to NVRAM, see next_scr)
 	input   [2:0] boot_sel,
 	input         verbose_boot,
+	input         pot_on,
+	input   [1:0] ram_cfg,        // 0 = 64MB, 1 = 32MB, 2 = 16MB, 3 = ROM auto-probe
+	input  [47:0] rom_mac,
+	input         dsp_ram96,      // 0 = 24KB (8Kx24), 1 = 96KB (32Kx24) external DSP SRAM
+	input         printer_en,     // 1 = virtual NeXT Laser Printer online, 0 = disconnected
+	input         paper_a4,       // 0 = US Letter ($08), 1 = A4 ($02)
 	input  [32:0] ts_host,       // host clock from hps_io TIMESTAMP (see next_scr)
 
 	// persistent 32-byte NVRAM host load/save interface (SD slot 6)
+	input         nv_present,
 	input         nv_active,
 	input   [4:0] nv_addr,
 	input   [7:0] nv_wdata,
@@ -94,6 +106,7 @@ module next_system #(
 	output  [7:0] nv_rdata,
 	input         nv_loaded,
 	output        nv_dirty,
+	output        nv_owned,
 
 	// external ethernet cable/backend state.  Internal loopback remains
 	// available inside next_enet_dma when this is false.
@@ -159,6 +172,7 @@ module next_system #(
 	// main RAM port, 32 bit, 64 MB (level req, level ack; see NeXT.sv
 	// and tb/ for the two implementations)
 	output reg        ram_req,
+	output reg        ram_rom,    // 0 = Main RAM (0x30000000), 1 = Boot ROM (0x34000000)
 	output reg        ram_we,
 	output reg  [3:0] ram_be,     // [3] = MSB byte lane
 	output reg [23:0] ram_addr,   // 32-bit word index
@@ -166,17 +180,22 @@ module next_system #(
 	input      [31:0] ram_dout,
 	input             ram_ack,
 	// the line next_ddram retains (docs/PERF_PLAN.md stage 2b), offered
-	// to the CPU cache's fills through the wrapper's cache_line_* sideband
+	// to the CPU cache's fills through next_ap68040's LINE_BURST sideband
 	input             ram_line_valid,
+	input             ram_line_rom,
 	input      [21:0] ram_line_tag,    // ram_addr[23:2]
 	input     [127:0] ram_line_data,   // word 0 in [127:96]
+	input             ram_line_pending,
+	input             ram_line_pending_rom,
+	input      [21:0] ram_line_pending_tag,
 
 	output        led,
 
-	// signed 16-bit stereo audio out (44.1 kHz sample rate)
-	output signed [15:0] audio_l,
-	output signed [15:0] audio_r,
+	// signed 16-bit stereo audio out (44.1 kHz sample rate, registered in clk domain)
+	output reg signed [15:0] audio_l,
+	output reg signed [15:0] audio_r,
 	input signed [15:0] audio_in,
+	input signed [15:0] audio_in_wb,
 
 	// ethernet frame bridge (next_enet_bridge in the emu top)
 	output        btx_req,
@@ -192,12 +211,23 @@ module next_system #(
 	input   [7:0] brx_data,
 	output        brx_ready,
 	output [47:0] enet_mac,
+	output  [1:0] enet_rx_mode,
+	output        enet_mac_valid,
+	output        enet_mac_stb,
 
 	// Z8530 SCC serial / MIDI channels
 	output        scc_txd_a,
 	input         scc_rxd_a,
+	input         scc_cts_a_n,
+	input         scc_dcd_a_n,
+	output        scc_rts_a_n,
+	output        scc_dtr_a_n,
 	output        scc_txd_b,
 	input         scc_rxd_b,
+	input         scc_cts_b_n,
+	input         scc_dcd_b_n,
+	output        scc_rts_b_n,
+	output        scc_dtr_b_n,
 
 	// debug
 	output [31:0] dbg_pc,
@@ -211,27 +241,40 @@ module next_system #(
 // CPU
 //----------------------------------------------------------------------------
 
-// the CPU's beat port (ap040_bus32_adapter.v for the contract)
-wire        b_req, b_write, b_instr, b_busy;
+// the CPU's beat port (wombat_bus32 aligned longword beats)
+wire        b_req, b_write;
 wire [31:2] b_addr;
 wire  [3:0] b_be;
 wire [31:0] b_wdata;
-wire  [2:0] b_fc;
 reg         b_ack;
 reg  [31:0] b_rdata;
 wire        nresetout;
 
-wire        walker_req, walker_we;
-wire [31:0] walker_addr, walker_wdat;
-reg         walker_ack;
-reg  [31:0] walker_data;
-reg         walker_berr;
+wire        bus_req, bus_write, bus_instr;
+wire  [1:0] bus_size;
+wire [31:0] bus_addr, bus_wdata, bus_rdata;
+wire  [2:0] bus_fc;
+wire        bus_ack;
+reg         cpu_berr;
 
-reg         berr_hold;
+// DMA line flush (next_ap68040 SNOOP = 2): flushes & invalidates dirty/clean
+// 68040 cache lines before DMA reads or writes Main RAM.
+reg         fl_req;
+reg  [31:4] fl_addr;
+reg         fl_wait, fl_ok, fl_stale;
+wire        fl_done, fl_dirty;
+wire [127:0] fl_line;
+wire        fill_stb;
+wire [31:4] fill_line;
+wire        sb_pending;
+wire        lb_ok, lb_wait;
+wire [127:0] lb_data;
+reg         wb_pend;
+reg   [1:0] wb_k;
+reg         dma_turn;
 
-// snoop pulse for DMA writes into main RAM (one per acknowledged write)
-reg        dma_snoop_stb;
-reg [31:0] dma_snoop_addr;
+wire [3:0]  ram_bank_en = (ram_cfg == 2'd1) ? 4'b0011 :
+                          (ram_cfg == 2'd2) ? 4'b0001 : 4'b1111;
 
 // ethernet DMA master port (driven by next_enet_dma below)
 wire        en_m_req, en_m_we;
@@ -310,164 +353,115 @@ wire        int_scc, int_scc_dma;
 
 wire  [2:0] ipl_level;
 
-// fractional pacing of internal cycles (see CPU_PACE_* above; 1/1 = off)
-localparam PACE_W = (CPU_PACE_DEN > 1) ? $clog2(CPU_PACE_DEN) : 1;
-reg [PACE_W-1:0] pace_acc = 0;
-wire pace = pace_acc < CPU_PACE_NUM;
-always @(posedge clk)
-	pace_acc <= (pace_acc == CPU_PACE_DEN-1) ? 1'd0 : pace_acc + 1'd1;
-
 wire [255:0] debug_status;
-assign dbg_pc  = debug_status[31:0];
-
-// DBcc period floor (see DBCC_FLOOR above): consecutive entries into the
-// core's S_DBCC1 state are kept DBCC_FLOOR ENABLED clocks apart.  The
-// entry is seen one clock after the core took the state (debug_status
-// carries the state register), so the owed stall lands on the state
-// after it; only idle clocks are gated, exactly as CPU_PACE gates them.
-// dbcc_since counts enabled clocks, the entry clock included, since the
-// last entry, saturating at the floor: a stall must not count toward
-// the next interval, or the loop settles below the floor.
-localparam DBCC_S = 8'd53;      // ap040_core.v S_DBCC1: re-check on every CPU drop
-localparam [2:0] DBCC_FLOOR_W = DBCC_FLOOR;
-wire       in_dbcc    = (debug_status[231:224] == DBCC_S);
-reg        dbcc_prev  = 0;      // in_dbcc last clock
-reg  [2:0] dbcc_since = DBCC_FLOOR_W;
-reg  [2:0] dbcc_left  = 0;      // stall clocks still owed
-wire       dbcc_entry = in_dbcc & ~dbcc_prev;
-wire       dbcc_stall = (dbcc_left != 0);
-
-// b_busy: a beat in flight or a transaction requested last clock, so a
-// request arriving during a stall starts one clock later at most and the
-// rest of the stall hides under the bus wait, as it did on the 16-bit bus
-wire clkena = b_busy | berr_hold | (pace & ~dbcc_stall);
-
+wire [127:0] debug_status2;
+wire bmap_soft_reset, kms_soft_reset, rtc_powerdown;
+reg  [3:0] warm_rst_cnt = 4'd0;
+reg        sys_reset    = 1'b1;
 always @(posedge clk) begin
-	dbcc_prev <= in_dbcc;
-	if (reset) begin
-		dbcc_left  <= 0;
-		dbcc_since <= DBCC_FLOOR_W;
-	end
-	else if (dbcc_entry) begin
-		dbcc_left  <= (dbcc_since < DBCC_FLOOR_W) ? DBCC_FLOOR_W - dbcc_since : 3'd0;
-		dbcc_since <= clkena ? 3'd1 : 3'd0;
-	end
-	else begin
-		if (dbcc_left != 0) dbcc_left <= dbcc_left - 1'd1;
-		if (clkena && dbcc_since != DBCC_FLOOR_W) dbcc_since <= dbcc_since + 1'd1;
-	end
+	if (reset) warm_rst_cnt <= 4'd0;
+	else if (bmap_soft_reset | kms_soft_reset | rtc_powerdown) warm_rst_cnt <= 4'hF;
+	else if (warm_rst_cnt != 4'd0) warm_rst_cnt <= warm_rst_cnt - 4'd1;
+	sys_reset <= reset | (warm_rst_cnt != 4'd0);
 end
+
 assign dbg_ipl = ipl_level;
+assign dbg_exception_valid = 1'b0;
+assign dbg_exception       = 512'd0;
 
-ap040_tg68k_compat #(
-	.AP040_HAS_MMU(1),
-	.AP040_HAS_FPU(1),
-	// Match Previous's non-Turbo 040: old Mach expects 44-byte FPU frames.
-	.AP040_FPU_REVISION(8'h40),
-	.AP040_ENABLE_CACHE(1),
-	// Post stores to main RAM only (0x04000000-0x07FFFFFF): device space
-	// must still be able to bus-error a write.  POST_STORES is a parameter
-	// of this module so the bench can run both ways.
-	.AP040_POST_STORES(POST_STORES),
-	.AP040_POST_LO(32'h0400_0000),
-	.AP040_POST_HI(32'h0800_0000),
-	.AP040_DEBUG_EXCEPTIONS(DEBUG_EXCEPTIONS),
-	.AP040_BUS32(1)
-) cpu
-(
+next_ap68040 #(
+	.FPU_REVISION(8'h40),
+	.SNOOP(2),
+	.CPU2X(CPU2X),
+	.NEXT_MWF(1),
+	.ROM_IN_DDR(ROM_IN_DDR),
+	.DBCC_CALIB((DBCC_FLOOR == 0) ? 0 : (CPU2X ? 2 : 1)),
+	.WT_PG_LO(8'h0B),
+	.WT_PG_HI(8'h0C),
+	.POST_LO(32'h0400_0000),
+	.POST_HI(32'h0C00_0000),
+	.LINE_BURST(1)
+) cpu (
 	.clk(clk),
-	.nreset(~reset),
-	.clkena_in(clkena),
-	.tick_in(1'b1), // Sample interrupts every clock, including bus waits.
+	.clk_cpu(clk_cpu),
+	.nreset(~sys_reset),
+	.post_ram_en(ram_bank_en),
 
-	// Cacheability follows the real 68040 model: everything is a cache
-	// candidate, gated by the CACR enables and the MMU cache-inhibit
-	// attributes (the boot ROM runs with the instruction cache only;
-	// the OS marks device pages noncacheable through the MMU).  The
-	// Amiga-specific window inputs stay off.  DMA writes to main RAM
-	// are snooped so the data cache never holds stale lines.
-	.cache_allow_all(1'b1),
-	.cache_snoop_stb(dma_snoop_stb),
-	.cache_snoop_addr(dma_snoop_addr),
-	.cache_z2_ena(1'b0),
-	.cache_z3_base0(5'd0),
-	.cache_z3_ena0(1'b0),
-	.cache_z3_base1(4'd0),
-	.cache_z3_ena1(1'b0),
-
-	// the 16-bit port idles (AP040_BUS32)
-	.data_in(16'd0),
 	.ipl(~ipl_level),
-	.ipl_autovector(1'b1),
-	.berr(berr_hold),
+	.berr(cpu_berr),
 
-	.addr_out(),
-	.data_write(),
-	.nwr(),
-	.nuds(),
-	.nlds(),
-	.busstate(),
-	.longword(),
+	.bus_req(bus_req),
+	.bus_write(bus_write),
+	.bus_instr(bus_instr),
+	.bus_size(bus_size),
+	.bus_addr(bus_addr),
+	.bus_wdata(bus_wdata),
+	.bus_fc(bus_fc),
+	.bus_ack(bus_ack),
+	.bus_rdata(bus_rdata),
+
+	.lb_ok(lb_ok),
+	.lb_wait(lb_wait),
+	.lb_data(lb_data),
+
+	.snoop_stb(1'b0),
+	.snoop_addr(32'd0),
+	.snoop_full(),
+
+	.fl_req(fl_req),
+	.fl_addr(fl_addr),
+	.fl_done(fl_done),
+	.fl_dirty(fl_dirty),
+	.fl_line(fl_line),
+	.fill_stb(fill_stb),
+	.fill_line(fill_line),
+	.sb_pending(sb_pending),
+
 	.nresetout(nresetout),
-	.fc(),
-
-	.b32_req(b_req),
-	.b32_write(b_write),
-	.b32_instr(b_instr),
-	.b32_addr(b_addr),
-	.b32_be(b_be),
-	.b32_wdata(b_wdata),
-	.b32_fc(b_fc),
-	.b32_ack(b_ack),
-	.b32_rdata(b_rdata),
-	.b32_busy(b_busy),
-	// the retained-line sideband (docs/PERF_PLAN.md stage 2b)
-	.cache_line_valid(sb_valid),
-	.cache_line_tag(sb_tag),
-	.cache_line_data(ram_line_data),
-
-	.mmu_addr_log(),
-	.mmu_addr_phys(),
-	.mmu_cache_inhibit(),
-
-	.walker_req(walker_req),
-	.walker_we(walker_we),
-	.walker_addr(walker_addr),
-	.walker_wdat(walker_wdat),
-	.walker_ack(walker_ack),
-	.walker_data(walker_data),
-	.walker_berr(walker_berr),
-
-	.cache_req(),
-	.cache_addr(),
-	.cache_data(16'd0),
-	.cache_ack(1'b0),
-	.cache_burst(),
-	.cache_burst_len(),
-	.cache_ramaddr(),
-
 	.cacr_out(),
 	.vbr_out(),
-	.debug_busy(),
+	.dbg_pc(dbg_pc),
 	.debug_fault(),
 	.debug_halted(dbg_halted),
 	.debug_status(debug_status),
-	.debug_status2(),
-	.debug_exception_valid(dbg_exception_valid),
-	.debug_exception(dbg_exception)
+	.debug_status2(debug_status2)
 );
 
-// devices also see the RESET instruction
+wombat_bus32 bus32 (
+	.clk(clk),
+	.nreset(~sys_reset),
+	.ce(1'b1),
+
+	.t_req(bus_req),
+	.t_write(bus_write),
+	.t_size(bus_size),
+	.t_addr(bus_addr),
+	.t_wdata(bus_wdata),
+	.t_berr(cpu_berr),
+	.t_ack(bus_ack),
+	.t_rdata(bus_rdata),
+	.t_active(),
+
+	.b_req(b_req),
+	.b_write(b_write),
+	.b_addr(b_addr),
+	.b_be(b_be),
+	.b_wdata(b_wdata),
+	.b_ack(b_ack),
+	.b_rdata(b_rdata)
+);
+
+// devices also see the RESET instruction and software/KMS/RTC warm resets
 // registered: a global-routed net (NeXT.qsf), ~4,000 device registers
 reg  dev_reset = 1;
-always @(posedge clk) dev_reset <= reset | ~nresetout;
+always @(posedge clk) dev_reset <= sys_reset | ~nresetout;
 
 //----------------------------------------------------------------------------
 // address decode
 //----------------------------------------------------------------------------
 
 localparam S_IDLE = 3'd0, S_INT = 3'd1, S_RAM = 3'd2, S_RAM_E = 3'd3, S_GAP = 3'd4,
-           S_RAM_MWF_R = 3'd5, S_RAM_MWF_W = 3'd6;
+           S_RAM_MWF_R = 3'd5, S_RAM_MWF_W = 3'd6, S_RAM_WB = 3'd7;
 reg  [2:0] state;
 
 // The 16-bit view of the beat for the ROM, VRAM, BMAP and the device
@@ -487,10 +481,16 @@ wire  [1:0] lanes    = half ? b_be[1:0] : b_be[3:2];
 wire [15:0] cpu_dout = half ? b_wdata[15:0] : b_wdata[31:16];
 wire        is_write = b_write;
 
-wire d_rom  = (cpu_addr[31:17] == 15'h0000) || (cpu_addr[31:17] == {8'h01, 7'd0});
-wire d_io   = (cpu_addr[31:24] == 8'h02) &&
-              ((cpu_addr[23:17] == 7'd0) || (cpu_addr[23:17] == 7'd8));
-wire d_bmap = (cpu_addr[31:16] == 16'h020C) || (cpu_addr[31:16] == 16'h820C);
+wire d_rom      = ((cpu_addr[31:17] == 15'h0000) || (cpu_addr[31:17] == {8'h01, 7'd0})) && !b_write;
+wire d_io_space = (cpu_addr[31:24] == 8'h02) &&
+                  ((cpu_addr[23:17] == 7'd0) || (cpu_addr[23:17] == 7'd8));
+wire d_bmap     = ((cpu_addr[31:16] == 16'h020C) || (cpu_addr[31:16] == 16'h820C)) &&
+                  (cpu_addr[15:6] == 10'd0);
+wire d_nbic_reg = (cpu_addr[31:16] == 16'h0202) && (cpu_addr[15:3] == 13'd0) &&
+                  (!cpu_addr[2] || b_write);
+wire d_nbic_slt = (cpu_addr[31:5] == 27'h787F_FFF) && (cpu_addr[4:3] != 2'b00) &&
+                  (!b_write || (cpu_addr[4:2] == 3'b011));
+wire d_nbic     = d_nbic_reg | d_nbic_slt;
 wire d_ram_mwf  = (cpu_addr[31:28] == 4'h1);          // 0x10-0x1F MWF mirrors
 wire d_ram      = (cpu_addr[31:26] == 6'b000001) ||   // 0x04-0x07
                   d_ram_mwf;
@@ -551,7 +551,9 @@ function automatic [31:0] mwf32;
 	end
 endfunction
 
-wire d_any  = d_rom | d_io | d_bmap | d_ram | d_vram;
+wire io_mapped;
+wire d_io   = d_io_space && io_mapped;
+wire d_any  = d_rom | d_io | d_bmap | d_nbic | d_ram | d_vram;
 
 //----------------------------------------------------------------------------
 // bus cycle state machine
@@ -559,39 +561,36 @@ wire d_any  = d_rom | d_io | d_bmap | d_ram | d_vram;
 
 localparam G_ENET = 4'd0, G_MO = 4'd1, G_SND = 4'd2, G_SCSI = 4'd3, G_PRINT = 4'd4, G_SNDIN = 4'd5, G_DSP = 4'd6, G_M2M = 4'd7, G_SCC = 4'd8;
 (* syn_encoding = "user" *) reg [3:0] dma_grant;
-reg        sel_rom, sel_vram, sel_io, sel_bmap;
+reg        sel_rom, sel_vram, sel_io, sel_bmap, sel_nbic;
 
-// a beat to serve: not the retire clock of the one just acknowledged (the
-// adapter still shows it under b_ack), not while a bus error is reported
-wire cpu_req = b_req && !b_ack && !berr_hold;
+// a beat to serve: not the retire clock of the one just acknowledged,
+// not while a bus error pulse is out
+wire cpu_req = b_req && !b_ack && !cpu_berr;
 
-// The retained-line sideband (docs/PERF_PLAN.md stage 2b).  The cache
-// compares the physical address it asked for, so the tag offered is the
-// CPU's own address of the line it last read from RAM (sb_tag, latched
-// with the beat; the MWF mirrors at 0x10-0x1F reach the same RAM through
-// a different address and simply miss), and the line is valid only
-// while next_ddram holds that very line whole.  A DMA or walker write
-// into it keeps the copy current (next_ddram updates the word) and the
-// snoop invalidates the cache's set, so no stale word can be served
-// from it; a burst in flight drops it.
-reg  [31:4] sb_tag;
-reg         sb_ram;
-wire        sb_valid = sb_ram && ram_line_valid && (ram_line_tag == sb_tag[25:4]);
-
-// walker service (the core never runs walker and CPU bus cycles at the
-// same time, see tb_ap040_program.v)
-wire walker_is_ram = (walker_addr[31:26] == 6'b000001) || (walker_addr[31:28] == 4'h1);
-reg  walker_armed;
-reg  walker_busy;
+// Retained-line burst sideband (next_ap68040 LINE_BURST = 1) for both
+// 64 MB Main RAM (ram_line_rom == 0) and 128 KB DDR3 Boot ROM (ram_line_rom == 1).
+wire        lb_is_ram   = (bus_addr[31:26] == 6'b000001) && ram_bank_en[bus_addr[25:24]];
+wire        lb_is_rom   = (ROM_IN_DDR != 0) &&
+                          ((bus_addr[31:17] == 15'h0000) || (bus_addr[31:17] == {8'h01, 7'd0}));
+wire [21:0] lb_tag_want = lb_is_rom ? {9'd0, bus_addr[16:4]} : bus_addr[25:4];
+wire        lb_hit      = (lb_is_ram || lb_is_rom) && ram_line_valid &&
+                          (ram_line_rom == lb_is_rom) && (ram_line_tag == lb_tag_want);
+wire        lb_pend_hit = (lb_is_ram || lb_is_rom) && ram_line_pending &&
+                          (ram_line_pending_rom == lb_is_rom) && (ram_line_pending_tag == lb_tag_want);
+wire        lb_quiet    = (state == S_IDLE) && !wb_pend;
+assign      lb_ok       = lb_hit && lb_quiet;
+assign      lb_wait     = (lb_hit && !lb_quiet) || lb_pend_hit;
+assign      lb_data     = ram_line_data;
 
 // internal read data mux (valid in cycle S_INT)
-wire [15:0] rom_q, vram_q, io_rdata, bmap_rdata;
-wire        bmap_tpe_select;
+wire [15:0] rom_q, vram_q, io_rdata, bmap_rdata, nbic_rdata;
+wire        bmap_tpe_select, bmap_busy;
 // NeXT MWF mirror reads return hardware constants (MWF0 = all-ones, MWF1..3 = 0).
 wire [15:0] vram_rdata = d_vram_mwf ? ((cpu_addr[25:24] == 2'd0) ? 16'hFFFF : 16'h0000) : vram_q;
 wire [15:0] int_rdata = sel_rom  ? rom_q :
                         sel_vram ? vram_rdata :
-                        sel_bmap ? bmap_rdata : io_rdata;
+                        sel_bmap ? bmap_rdata :
+                        sel_nbic ? nbic_rdata : io_rdata;
 
 assign en_m_ack = (state == S_RAM_E) && (dma_grant == G_ENET) && ram_ack;
 assign mo_m_ack = (state == S_RAM_E) && (dma_grant == G_MO) && ram_ack;
@@ -603,18 +602,18 @@ assign ds_m_ack = (state == S_RAM_E) && (dma_grant == G_DSP) && ram_ack;
 assign mm_m_ack = (state == S_RAM_E) && (dma_grant == G_M2M) && ram_ack;
 assign scc_m_ack = (state == S_RAM_E) && (dma_grant == G_SCC) && ram_ack;
 
-// DMA can reach physical main RAM only.  Keep the six high address
-// bits emitted by the controller until here; otherwise any invalid pointer
-// aliases modulo 64 MB and can overwrite unrelated data or MMU tables.
-wire en_m_is_ram = en_m_addr[29:24] == 6'b000001;
-wire mo_m_is_ram = mo_m_addr[29:24] == 6'b000001;
-wire sn_m_is_ram = sn_m_addr[29:24] == 6'b000001;
-wire sc_m_is_ram = sc_m_addr[29:24] == 6'b000001;
-wire pr_m_is_ram = pr_m_addr[29:24] == 6'b000001;
-wire si_m_is_ram = si_m_addr[29:24] == 6'b000001;
-wire ds_m_is_ram = ds_m_addr[29:24] == 6'b000001;
-wire mm_m_is_ram = mm_m_addr[29:24] == 6'b000001;
-wire scc_m_is_ram = scc_m_addr[29:24] == 6'b000001;
+// DMA can reach populated physical main RAM banks only.  Keep the six high
+// address bits emitted by the controller until here; otherwise any invalid
+// pointer aliases modulo 64 MB and can overwrite unrelated data or MMU tables.
+wire en_m_is_ram  = (en_m_addr[29:24]  == 6'b000001) && ram_bank_en[en_m_addr[23:22]];
+wire mo_m_is_ram  = (mo_m_addr[29:24]  == 6'b000001) && ram_bank_en[mo_m_addr[23:22]];
+wire sn_m_is_ram  = (sn_m_addr[29:24]  == 6'b000001) && ram_bank_en[sn_m_addr[23:22]];
+wire sc_m_is_ram  = (sc_m_addr[29:24]  == 6'b000001) && ram_bank_en[sc_m_addr[23:22]];
+wire pr_m_is_ram  = (pr_m_addr[29:24]  == 6'b000001) && ram_bank_en[pr_m_addr[23:22]];
+wire si_m_is_ram  = (si_m_addr[29:24]  == 6'b000001) && ram_bank_en[si_m_addr[23:22]];
+wire ds_m_is_ram  = (ds_m_addr[29:24]  == 6'b000001) && ram_bank_en[ds_m_addr[23:22]];
+wire mm_m_is_ram  = (mm_m_addr[29:24]  == 6'b000001) && ram_bank_en[mm_m_addr[23:22]];
+wire scc_m_is_ram = (scc_m_addr[29:24] == 6'b000001) && ram_bank_en[scc_m_addr[23:22]];
 assign en_m_err = en_m_req && !en_m_is_ram;
 assign mo_m_err = mo_m_req && !mo_m_is_ram;
 assign sn_m_err = sn_m_req && !sn_m_is_ram;
@@ -625,189 +624,147 @@ assign ds_m_err = ds_m_req && !ds_m_is_ram;
 assign mm_m_err = mm_m_req && !mm_m_is_ram;
 assign scc_m_err = scc_m_req && !scc_m_is_ram;
 
-always @(posedge clk) begin
-	b_ack <= 0;
-	// The walker's acknowledge is a LEVEL held until the MMU drops its
-	// request, not a one-clock pulse: the MMU samples it only under the
-	// CPU's clock enable, and with the core paced (CPU_PACE 1 of 2) a
-	// pulse landing on the un-enabled clock was lost, hanging the table
-	// walk until the stall watchdog faulted it (every MMU test of the CPU
-	// suite failed +pace this way).  The MMU inserts a request-low cycle
-	// after every descriptor transaction (w_issued), so a held ack can
-	// never complete the next one -- the contract ap040_walker_cdc keeps.
-	if (!walker_req) begin
-		walker_ack <= 0;
-		walker_berr<= 0;
-	end
+reg        dm_any;
+reg  [3:0] dm_grant_w;
+reg        dm_we_w;
+reg  [3:0] dm_be_w;
+reg [23:0] dm_addr_w;
+reg [31:0] dm_din_w;
+always @(*) begin
+	dm_any     = 1'b1;
+	dm_grant_w = G_ENET;
+	dm_we_w    = en_m_we;
+	dm_be_w    = en_m_be;
+	dm_addr_w  = en_m_addr[23:0];
+	dm_din_w   = en_m_din;
+	if      (en_m_req  && en_m_is_ram)  begin dm_grant_w = G_ENET;  dm_we_w = en_m_we;  dm_be_w = en_m_be;  dm_addr_w = en_m_addr[23:0];  dm_din_w = en_m_din;  end
+	else if (mo_m_req  && mo_m_is_ram)  begin dm_grant_w = G_MO;    dm_we_w = mo_m_we;  dm_be_w = mo_m_be;  dm_addr_w = mo_m_addr[23:0];  dm_din_w = mo_m_din;  end
+	else if (sn_m_req  && sn_m_is_ram)  begin dm_grant_w = G_SND;   dm_we_w = sn_m_we;  dm_be_w = sn_m_be;  dm_addr_w = sn_m_addr[23:0];  dm_din_w = sn_m_din;  end
+	else if (sc_m_req  && sc_m_is_ram)  begin dm_grant_w = G_SCSI;  dm_we_w = sc_m_we;  dm_be_w = sc_m_be;  dm_addr_w = sc_m_addr[23:0];  dm_din_w = sc_m_din;  end
+	else if (pr_m_req  && pr_m_is_ram)  begin dm_grant_w = G_PRINT; dm_we_w = pr_m_we;  dm_be_w = pr_m_be;  dm_addr_w = pr_m_addr[23:0];  dm_din_w = pr_m_din;  end
+	else if (ds_m_req  && ds_m_is_ram)  begin dm_grant_w = G_DSP;   dm_we_w = ds_m_we;  dm_be_w = ds_m_be;  dm_addr_w = ds_m_addr[23:0];  dm_din_w = ds_m_din;  end
+	else if (si_m_req  && si_m_is_ram)  begin dm_grant_w = G_SNDIN; dm_we_w = si_m_we;  dm_be_w = si_m_be;  dm_addr_w = si_m_addr[23:0];  dm_din_w = si_m_din;  end
+	else if (mm_m_req  && mm_m_is_ram)  begin dm_grant_w = G_M2M;   dm_we_w = mm_m_we;  dm_be_w = mm_m_be;  dm_addr_w = mm_m_addr[23:0];  dm_din_w = mm_m_din;  end
+	else if (scc_m_req && scc_m_is_ram) begin dm_grant_w = G_SCC;   dm_we_w = scc_m_we; dm_be_w = scc_m_be; dm_addr_w = scc_m_addr[23:0]; dm_din_w = scc_m_din; end
+	else                                dm_any = 1'b0;
+end
 
-	dma_snoop_stb <= 0;
-	if (reset) begin
-		state <= S_IDLE;
-		berr_hold <= 0;
-		{sel_rom, sel_vram, sel_io, sel_bmap} <= 0;
-		ram_req <= 0;
-		walker_armed <= 1;
-		walker_busy <= 0;
-		half_r <= 0;
-		sb_ram <= 0;
-		sb_tag <= 0;
+wire [31:4] dm_line_w  = {6'b000001, dm_addr_w[23:2]};
+wire        dm_line_ok = fl_ok && (fl_addr == dm_line_w);
+wire        dm_flushed = dm_line_ok && !wb_pend && !sb_pending;
+wire        fill_hit   = fill_stb && (fill_line == fl_addr);
+
+always @(posedge clk) begin
+	b_ack    <= 0;
+	cpu_berr <= 0;
+	fl_req   <= 0;
+	if (sys_reset) begin
+		state    <= S_IDLE;
+		cpu_berr <= 0;
+		{sel_rom, sel_vram, sel_io, sel_bmap, sel_nbic} <= 0;
+		ram_req  <= 0;
+		ram_rom  <= 0;
+		half_r   <= 0;
+		fl_req   <= 0;
+		fl_addr  <= 0;
+		fl_wait  <= 0;
+		fl_ok    <= 0;
+		fl_stale <= 0;
+		wb_pend  <= 0;
+		wb_k     <= 0;
+		dma_turn <= 0;
 	end
 	else begin
-		// the adapter drops the faulted beat on the next enabled clock;
-		// berr stays up until it has (two clocks, as on the 16-bit bus)
-		if (berr_hold && !b_req) berr_hold <= 0;
-		if (!walker_req) walker_armed <= 1;
+		if (fill_hit) begin
+			fl_ok    <= 0;
+			fl_stale <= 1;
+		end
+		if (fl_done) begin
+			fl_wait <= 0;
+			if (fl_dirty) begin
+				wb_pend <= 1;
+				wb_k    <= 0;
+			end
+			else fl_ok <= !fl_stale && !fill_hit;
+		end
+		else if (!fl_wait && !wb_pend && dm_any && !dm_line_ok) begin
+			fl_req   <= 1;
+			fl_wait  <= 1;
+			fl_addr  <= dm_line_w;
+			fl_ok    <= 0;
+			fl_stale <= 0;
+		end
 
 		case (state)
 		S_IDLE: begin
-			{sel_rom, sel_vram, sel_io, sel_bmap} <= 0;
-			if (walker_req && walker_armed) begin
-				walker_armed <= 0;
-				if (!walker_is_ram) walker_berr <= 1;
-				else begin
-					walker_busy <= 1;
-					ram_req  <= 1;
-					ram_we   <= walker_we;
-					ram_be   <= 4'b1111;
-					ram_addr <= walker_addr[25:2];
-					ram_din  <= walker_wdat;
-					state    <= S_RAM;
-				end
+			{sel_rom, sel_vram, sel_io, sel_bmap, sel_nbic} <= 0;
+			if (wb_pend) begin
+				ram_req  <= 1;
+				ram_rom  <= 0;
+				ram_we   <= 1;
+				ram_be   <= 4'b1111;
+				ram_addr <= {fl_addr[25:4], wb_k};
+				ram_din  <= fl_line[127 - 32 * wb_k -: 32];
+				state    <= S_RAM_WB;
 			end
-			else if (en_m_req && !cpu_req && !berr_hold) begin
-				if (en_m_is_ram) begin
-					ram_req  <= 1;
-					ram_we   <= en_m_we;
-					ram_be   <= en_m_be;
-					ram_addr <= en_m_addr[23:0];
-					ram_din  <= en_m_din;
-					dma_grant <= G_ENET;
-					state    <= S_RAM_E;
-				end
-			end
-			else if (mo_m_req && !cpu_req && !berr_hold) begin
-				if (mo_m_is_ram) begin
-					ram_req  <= 1;
-					ram_we   <= mo_m_we;
-					ram_be   <= mo_m_be;
-					ram_addr <= mo_m_addr[23:0];
-					ram_din  <= mo_m_din;
-					dma_grant <= G_MO;
-					state    <= S_RAM_E;
-				end
-			end
-			else if (sn_m_req && !cpu_req && !berr_hold) begin
-				if (sn_m_is_ram) begin
-					ram_req  <= 1;
-					ram_we   <= sn_m_we;
-					ram_be   <= sn_m_be;
-					ram_addr <= sn_m_addr[23:0];
-					ram_din  <= sn_m_din;
-					dma_grant <= G_SND;
-					state    <= S_RAM_E;
-				end
-			end
-			else if (sc_m_req && !cpu_req && !berr_hold) begin
-				if (sc_m_is_ram) begin
-					ram_req  <= 1;
-					ram_we   <= sc_m_we;
-					ram_be   <= sc_m_be;
-					ram_addr <= sc_m_addr[23:0];
-					ram_din  <= sc_m_din;
-					dma_grant <= G_SCSI;
-					state    <= S_RAM_E;
-				end
-			end
-			else if (pr_m_req && !cpu_req && !berr_hold) begin
-				if (pr_m_is_ram) begin
-					ram_req  <= 1;
-					ram_we   <= pr_m_we;
-					ram_be   <= pr_m_be;
-					ram_addr <= pr_m_addr[23:0];
-					ram_din  <= pr_m_din;
-					dma_grant <= G_PRINT;
-					state    <= S_RAM_E;
-				end
-			end
-			else if (ds_m_req && !cpu_req && !berr_hold) begin
-				if (ds_m_is_ram) begin
-					ram_req   <= 1;
-					ram_we    <= ds_m_we;
-					ram_be    <= ds_m_be;
-					ram_addr  <= ds_m_addr[23:0];
-					ram_din   <= ds_m_din;
-					dma_grant <= G_DSP;
-					state     <= S_RAM_E;
-				end
-			end
-			else if (si_m_req && !cpu_req && !berr_hold) begin
-				if (si_m_is_ram) begin
-					ram_req <= 1;
-					ram_we <= si_m_we;
-					ram_be <= si_m_be;
-					ram_addr <= si_m_addr[23:0];
-					ram_din <= si_m_din;
-					dma_grant <= G_SNDIN;
-					state <= S_RAM_E;
-				end
-			end
-			else if (mm_m_req && !cpu_req && !berr_hold) begin
-				if (mm_m_is_ram) begin
-					ram_req   <= 1;
-					ram_we    <= mm_m_we;
-					ram_be    <= mm_m_be;
-					ram_addr  <= mm_m_addr[23:0];
-					ram_din   <= mm_m_din;
-					dma_grant <= G_M2M;
-					state     <= S_RAM_E;
-				end
-			end
-			else if (scc_m_req && !cpu_req && !berr_hold) begin
-				if (scc_m_is_ram) begin
-					ram_req   <= 1;
-					ram_we    <= scc_m_we;
-					ram_be    <= scc_m_be;
-					ram_addr  <= scc_m_addr[23:0];
-					ram_din   <= scc_m_din;
-					dma_grant <= G_SCC;
-					state     <= S_RAM_E;
-				end
+			else if (dm_any && dm_flushed && !cpu_berr && (dma_turn || !cpu_req)) begin
+				dma_turn  <= 0;
+				ram_req   <= 1;
+				ram_rom   <= 0;
+				ram_we    <= dm_we_w;
+				ram_be    <= dm_be_w;
+				ram_addr  <= dm_addr_w;
+				ram_din   <= dm_din_w;
+				dma_grant <= dm_grant_w;
+				state     <= S_RAM_E;
 			end
 			else if (cpu_req) begin
-				if (!d_any) berr_hold <= 1;
+				dma_turn <= 1;
+				if (!d_any) cpu_berr <= 1;
+				else if ((ROM_IN_DDR != 0) && d_rom) begin
+					ram_req  <= 1;
+					ram_rom  <= 1;
+					ram_we   <= 0;
+					ram_be   <= 4'b1111;
+					ram_addr <= {9'd0, b_addr[16:2]};
+					state    <= S_RAM;
+				end
 				else if (d_ram) begin
-					if (d_ram_mwf && !b_write) begin
+					if (!ram_bank_en[b_addr[25:24]]) begin
+						b_rdata <= (d_ram_mwf && (b_addr[27:26] == 2'd0)) ? 32'hFFFF_FFFF :
+						           d_ram_mwf ? 32'h0000_0000 : {b_addr, 2'b00};
+						b_ack   <= 1;
+					end
+					else if (d_ram_mwf && !b_write) begin
 						b_rdata <= (b_addr[27:26] == 2'd0) ? 32'hFFFF_FFFF : 32'h0000_0000;
 						b_ack   <= 1;
 					end
 					else if (d_ram_mwf) begin
 						ram_req  <= 1;
+						ram_rom  <= 0;
 						ram_we   <= 0;
 						ram_be   <= 4'b1111;
 						ram_addr <= b_addr[25:2];
 						state    <= S_RAM_MWF_R;
 					end
 					else begin
-						// one 32-bit transaction per beat
 						ram_req  <= 1;
+						ram_rom  <= 0;
 						ram_we   <= b_write;
 						ram_be   <= b_be;
 						ram_addr <= b_addr[25:2];
 						ram_din  <= b_wdata;
 						state    <= S_RAM;
-						if (!b_write) begin
-							sb_tag <= b_addr[31:4];
-							sb_ram <= 1;
-						end
 					end
 				end
-				else begin
+				else if (!(d_bmap && bmap_busy)) begin
 					// 16-bit target: first sub-cycle (the upper half unless
 					// it has no byte enabled)
 					sel_rom  <= d_rom;
 					sel_vram <= d_vram;
-					sel_io   <= d_io;
+					sel_io   <= d_io_space;
 					sel_bmap <= d_bmap;
+					sel_nbic <= d_nbic;
 					half_r   <= half;
 					state    <= S_INT;
 				end
@@ -817,7 +774,7 @@ always @(posedge clk) begin
 		S_INT: begin
 			// the sub-cycle: the selected target sees sel/we/lanes/wdata
 			// in this clock and its read data is taken at the end of it
-			{sel_rom, sel_vram, sel_io, sel_bmap} <= 0;
+			{sel_rom, sel_vram, sel_io, sel_bmap, sel_nbic} <= 0;
 			if (half_r) b_rdata[15:0]  <= int_rdata;
 			else        b_rdata[31:16] <= int_rdata;
 			if (!half_r && (b_be[1:0] != 2'b00)) begin
@@ -836,29 +793,24 @@ always @(posedge clk) begin
 			// lower half settles for the ROM's and the VRAM's read)
 			sel_rom  <= d_rom;
 			sel_vram <= d_vram;
-			sel_io   <= d_io;
+			sel_io   <= d_io_space;
 			sel_bmap <= d_bmap;
+			sel_nbic <= d_nbic;
 			state    <= S_INT;
 		end
 
 		S_RAM: begin
 			if (ram_ack) begin
 				ram_req <= 0;
-				if (walker_busy) begin
-					walker_busy <= 0;
-					walker_ack  <= 1;
-					walker_data <= ram_dout;
-				end
-				else begin
-					b_rdata <= ram_dout;
-					b_ack   <= 1;
-				end
-				state <= S_IDLE;
+				b_rdata <= ram_dout;
+				b_ack   <= 1;
+				state   <= S_IDLE;
 			end
 		end
 
 		// Two-beat main-RAM MWF write: read full 32-bit word, apply 2bpp Porter-Duff
 		// function across all 16 pixels, then write back under b_be byte enables.
+		// (ap68040_dmu NEXT_MWF already pushed & invalidated any cached canonical line.)
 		S_RAM_MWF_R: begin
 			if (ram_ack) begin
 				ram_req <= 0;
@@ -867,27 +819,31 @@ always @(posedge clk) begin
 			end
 		end
 
-		// Write composited 32-bit word back to main RAM and broadcast a D-cache
-		// snoop invalidation on the canonical 0x04..0x07 physical alias so cached
-		// backing-store reads observe the raster-op update immediately.
 		S_RAM_MWF_W: begin
-			ram_req        <= 1;
-			ram_we         <= 1;
-			ram_be         <= b_be;
-			ram_addr       <= b_addr[25:2];
-			dma_snoop_stb  <= 1;
-			dma_snoop_addr <= {6'b000001, b_addr[25:2], 2'b00};
-			state          <= S_RAM;
+			ram_req  <= 1;
+			ram_rom  <= 0;
+			ram_we   <= 1;
+			ram_be   <= b_be;
+			ram_addr <= b_addr[25:2];
+			state    <= S_RAM;
 		end
 
 		S_RAM_E: begin
 			if (ram_ack) begin
 				ram_req <= 0;
-				state <= S_IDLE;
-				if (ram_we) begin
-					dma_snoop_stb <= 1;
-					dma_snoop_addr <= {6'b000001, ram_addr, 2'b00};
+				state   <= S_IDLE;
+			end
+		end
+
+		S_RAM_WB: begin
+			if (ram_ack) begin
+				ram_req <= 0;
+				state   <= S_IDLE;
+				if (wb_k == 2'd3) begin
+					wb_pend <= 0;
+					fl_ok   <= !fl_stale && !fill_hit;
 				end
+				else wb_k <= wb_k + 2'd1;
 			end
 		end
 
@@ -900,7 +856,7 @@ end
 // boot ROM
 //----------------------------------------------------------------------------
 
-next_rom #(.ROM_INIT_EN(ROM_INIT_EN), .ROM_INIT(ROM_INIT)) rom
+next_rom #(.ROM_INIT_EN(ROM_INIT_EN), .ROM_INIT(ROM_INIT), .ROM_IN_DDR(ROM_IN_DDR)) rom
 (
 	.clk(clk),
 	.a_addr(cpu_addr[16:1]),
@@ -931,9 +887,14 @@ next_vram vram
 	.b_q(scan_q)
 );
 
+reg [6:0] bright_reg = 7'h50;
+reg [1:0] bright_pend = 2'd0;
+reg       bright_hi_nz = 1'b0;
+
 next_video video
 (
 	.clk(clk_vid),
+	.bright(bright_reg),
 	.hsync(hsync),
 	.vsync(vsync),
 	.hblank(hblank),
@@ -944,74 +905,162 @@ next_video video
 	.vram_q(scan_q)
 );
 
-// vertical blank into the system clock domain: synchronize the level,
-// pulse on the rising edge
-reg [2:0] vblank_sync;
-always @(posedge clk) vblank_sync <= {vblank_sync[1:0], vblank};
-wire vbl = vblank_sync[1] & ~vblank_sync[2];
+// vertical blank and scanline counter synchronized into the system clock domain
+reg [2:0] vblank_sync, hsync_sync;
+always @(posedge clk) begin
+	vblank_sync <= {vblank_sync[1:0], vblank};
+	hsync_sync  <= {hsync_sync[1:0],  hsync};
+end
+wire vbl        =  vblank_sync[1] & ~vblank_sync[2];
+wire vbl_end    = ~vblank_sync[1] &  vblank_sync[2];
+wire hsync_rise =  hsync_sync[1]  & ~hsync_sync[2];
+
+reg  [9:0] sys_vcnt = 10'd0;
+reg        vid_blk_stb = 1'b0;
+reg  [7:0] vid_blk = 8'd0;
+always @(posedge clk) begin
+	vid_blk_stb <= 1'b0;
+	if (reset) begin
+		sys_vcnt <= 10'd0;
+		vid_blk  <= 8'd0;
+	end else if (vbl) begin
+		sys_vcnt <= 10'd832;
+	end else if (vbl_end) begin
+		sys_vcnt    <= 10'd0;
+		vid_blk     <= 8'h1A;
+		vid_blk_stb <= 1'b1;
+	end else if (hsync_rise) begin
+		sys_vcnt <= sys_vcnt + 10'd1;
+		if (sys_vcnt[1:0] == 2'd3) begin
+			vid_blk_stb <= 1'b1;
+			if (sys_vcnt < 10'd831)
+				vid_blk <= sys_vcnt[9:2] + 8'h1B;
+			else
+				vid_blk <= {3'd0, (sys_vcnt - 10'd831) >> 2} + 8'd1;
+		end
+	end
+end
 
 //----------------------------------------------------------------------------
 // device space
 //----------------------------------------------------------------------------
 
-wire [16:0] io_off = cpu_addr[16:0];
+wire [16:0] io_off  = cpu_addr[16:0];
+wire [14:0] dma_off = {io_off[14:13], 1'b0, io_off[11:0]};
+wire        in_dma  = !io_off[16] && !io_off[15];
 
-wire io_enet  = sel_io && !io_off[16] && (
-                (io_off[15:4]  == 12'h600)  ||                  // 0x6000-0x600f MB8795
-                (io_off[15:2]  == 14'h044)  ||                  // 0x0110 EN_TX CSR
-                (io_off[15:2]  == 14'h054)  ||                  // 0x0150 EN_RX CSR
-                (io_off[15:4]  == 12'h411)  ||                  // 0x4110-0x411f EN_TX active
-                (io_off[15:2]  == 14'h1051) ||                  // 0x4144-0x4147 EN_RX saved limit
-                (io_off[15:4]  == 12'h415)  ||                  // 0x4150-0x415f EN_RX active
-                (io_off[15:2]  == 14'h10C4) ||                  // 0x4310
-                (io_off[15:2]  == 14'h10D4));                   // 0x4350
-wire io_mo_osp = sel_io && (io_off[16:5] == 12'h900);           // 0x12000-0x1201f
-wire io_mo_csr = sel_io && (io_off[16:2] == 15'h0014);          // 0x00050-0x00053
-wire io_mo_ptr = sel_io && (io_off[16:4] == 13'h405);           // 0x04050-0x0405f
-wire io_mo_ini = sel_io && (io_off[16:2] == 15'h1094);          // 0x04250-0x04253
+// Hardware I/O address decode matching Previous ioMemTabNEXT.c on monochrome
+// NeXTcube 68040 (unmapped gaps and color-only 0x18100/0x18180 Bus-Error).
+reg io_mapped_r;
+assign io_mapped = io_mapped_r;
+always @(*) begin
+	io_mapped_r = 1'b0;
+	case (io_off[16:13])
+	4'h0: begin // 0x00000..0x01FFF: ISP DMA CSRs (mask 0x1efff)
+		case (io_off[11:2])
+		10'h004, 10'h010, 10'h014, 10'h020, 10'h024, 10'h030,
+		10'h034, 10'h044, 10'h054, 10'h060, 10'h070, 10'h074: io_mapped_r = 1'b1;
+		default: io_mapped_r = 1'b0;
+		endcase
+	end
+	4'h2: begin // 0x04000..0x05FFF: ISP DMA pointers & init (mask 0x1efff)
+		if (io_off[11:9] == 3'b000) begin
+			case (io_off[8:4])
+			5'h00, 5'h01, 5'h03, 5'h04, 5'h05, 5'h07, 5'h08, 5'h09,
+			5'h0C, 5'h0D, 5'h10, 5'h11, 5'h14, 5'h15, 5'h18, 5'h1C, 5'h1D: io_mapped_r = 1'b1;
+			default: io_mapped_r = 1'b0;
+			endcase
+		end else if ((io_off[11:9] == 3'b001) && (io_off[3:2] == 2'b00)) begin
+			case (io_off[8:4])
+			5'h01, 5'h04, 5'h05, 5'h08, 5'h09, 5'h0C, 5'h0D,
+			5'h11, 5'h15, 5'h1C, 5'h1D: io_mapped_r = 1'b1;
+			default: io_mapped_r = 1'b0;
+			endcase
+		end
+	end
+	4'h3: begin // 0x06000..0x07FFF
+		if (!io_off[12])
+			io_mapped_r = (io_off[4:1] < 4'hA) || ((io_off[4:1] == 4'hA) && lanes[1]);
+		else
+			io_mapped_r = 1'b1;
+	end
+	4'h4: io_mapped_r = 1'b1; // 0x08000..0x09FFF: DSP Host Port
+	4'h6: io_mapped_r = 1'b1; // 0x0C000..0x0DFFF: SCR1, SID, SCR2
+	4'h7: io_mapped_r = !io_off[12] || !io_off[3]; // 0x0E000 KMS, 0x0F000 Printer (0..7)
+	4'h8: io_mapped_r = !io_off[1] && lanes[1];    // 0x10000..0x11FFF: Brightness (+0)
+	4'h9: io_mapped_r = (io_off[4:1] < 4'hB) || ((io_off[4:1] == 4'hB) && lanes[1]); // 0x12000 MO (0..0x16)
+	4'hA: begin // 0x14000..0x15FFF: ESP (!bit8) & Floppy (bit8), mask 0x1e12f
+		if (!io_off[8])
+			io_mapped_r = !io_off[5] || (io_off[3:1] == 3'b000);
+		else
+			io_mapped_r = !io_off[5] && (!io_off[3] || ((io_off[2:1] == 2'b00) && lanes[1]));
+	end
+	4'hB: io_mapped_r = !io_off[1] && (!io_off[2] || lanes[1]); // 0x16000 Hardclock (+0..+1, +4)
+	4'hC: io_mapped_r = (io_off[8:3] == 6'd0);                  // 0x18000 SCC (0x181xx color Bus-Errors)
+	4'hD: io_mapped_r = 1'b1;                                   // 0x1A000 Event Counter
+	default: io_mapped_r = 1'b0;
+	endcase
+end
+
+wire io_enet  = sel_io && (((io_off[16:12] == 5'h06) && !io_off[4]) || (in_dma && (
+                (dma_off[14:2] == 13'h044)  ||                  // 0x0110 EN_TX CSR
+                (dma_off[14:2] == 13'h054)  ||                  // 0x0150 EN_RX CSR
+                (dma_off[14:2] == 13'h1040) ||                  // 0x4100-0x4103 EN_TX saved next
+                (dma_off[14:4] == 11'h411)  ||                  // 0x4110-0x411f EN_TX active
+                (dma_off[14:2] == 13'h1050) ||                  // 0x4140-0x4143 EN_RX saved next
+                (dma_off[14:2] == 13'h1051) ||                  // 0x4144-0x4147 EN_RX saved limit
+                (dma_off[14:4] == 11'h415)  ||                  // 0x4150-0x415f EN_RX active
+                (dma_off[14:2] == 13'h10C4) ||                  // 0x4310
+                (dma_off[14:2] == 13'h10D4))));                 // 0x4350
+wire io_memtim = sel_io && (io_off[16:12] == 5'h06) && io_off[4]; // 0x6010-0x6014 Memory Timing
+wire io_mo_osp = sel_io && (io_off[16:13] == 4'h9);              // 0x12000-0x1201f (mask 0x1e01f)
+wire io_mo_csr = sel_io && in_dma && (dma_off[14:2] == 13'h0014);// 0x00050-0x00053
+wire io_mo_ptr = sel_io && in_dma && (dma_off[14:4] == 11'h405); // 0x04050-0x0405f
+wire io_mo_ini = sel_io && in_dma && (dma_off[14:2] == 13'h1094);// 0x04250-0x04253
 wire io_mo     = io_mo_osp | io_mo_csr | io_mo_ptr | io_mo_ini;
-wire io_kms    = sel_io && (io_off[16:4] == 13'hE00);           // 0x0e000-0x0e00f
-wire io_sn_csr = sel_io && (io_off[16:2] == 15'h0010);          // 0x00040-0x00043
-wire io_sn_ptr = sel_io && (io_off[16:4] == 13'h404);           // 0x04040-0x0404f
-wire io_sn_ini = sel_io && (io_off[16:2] == 15'h1090);          // 0x04240-0x04243
+wire io_kms    = sel_io && (io_off[16:12] == 5'h0E);             // 0x0e000-0x0e00f (mask 0x1f00f)
+wire io_sn_csr = sel_io && in_dma && (dma_off[14:2] == 13'h0010);// 0x00040-0x00043
+wire io_sn_ptr = sel_io && in_dma && (dma_off[14:4] == 11'h404); // 0x04040-0x0404f
+wire io_sn_ini = sel_io && in_dma && (dma_off[14:2] == 13'h1090);// 0x04240-0x04243
 wire io_snd    = io_kms | io_sn_csr | io_sn_ptr | io_sn_ini;
-wire io_si_csr = sel_io && (io_off[16:2] == 15'h0020);          // 0x00080-0x00083
-wire io_si_sptr= sel_io && (io_off[16:2] == 15'h101d);          // 0x04074-0x04077 (saved limit; others use next_dma_stub)
-wire io_si_ptr = sel_io && (io_off[16:4] == 13'h408);           // 0x04080-0x0408f
-wire io_si_ini = sel_io && (io_off[16:2] == 15'h10a0);          // 0x04280-0x04283
+wire io_si_csr = sel_io && in_dma && (dma_off[14:2] == 13'h0020);// 0x00080-0x00083
+wire io_si_sptr= sel_io && in_dma && (dma_off[14:2] == 13'h101d);// 0x04074-0x04077 (saved limit; others use next_dma_stub)
+wire io_si_ptr = sel_io && in_dma && (dma_off[14:4] == 11'h408); // 0x04080-0x0408f
+wire io_si_ini = sel_io && in_dma && (dma_off[14:2] == 13'h10a0);// 0x04280-0x04283
 wire io_sndin  = io_si_csr | io_si_sptr | io_si_ptr | io_si_ini;
-wire io_sc_csr = sel_io && (io_off[16:2] == 15'h0004);          // 0x00010-0x00013
-wire io_sc_ptr = sel_io && (io_off[16:4] == 13'h401);           // 0x04010-0x0401f
-wire io_sc_ini = sel_io && (io_off[16:2] == 15'h1084);          // 0x04210-0x04213
+wire io_sc_csr = sel_io && in_dma && (dma_off[14:2] == 13'h0004);// 0x00010-0x00013
+wire io_sc_ptr = sel_io && in_dma && (dma_off[14:4] == 11'h401); // 0x04010-0x0401f
+wire io_sc_ini = sel_io && in_dma && (dma_off[14:2] == 13'h1084);// 0x04210-0x04213
 wire io_scsi   = io_sc_csr | io_sc_ptr | io_sc_ini;
-wire io_lp     = sel_io && (io_off[16:4] == 13'hF00);           // 0x0f000-0x0f00f LP CSR
-wire io_pr_csr = sel_io && (io_off[16:2] == 15'h0024);          // 0x00090-0x00093
-wire io_pr_ptr = sel_io && (io_off[16:4] == 13'h409);           // 0x04090-0x0409f
-wire io_pr_ini = sel_io && (io_off[16:2] == 15'h10A4);          // 0x04290-0x04293
+wire io_lp     = sel_io && (io_off[16:12] == 5'h0F) && !io_off[3];// 0x0f000-0x0f007 LP CSR/Data
+wire io_pr_csr = sel_io && in_dma && (dma_off[14:2] == 13'h0024);// 0x00090-0x00093
+wire io_pr_ptr = sel_io && in_dma && (dma_off[14:4] == 11'h409); // 0x04090-0x0409f
+wire io_pr_ini = sel_io && in_dma && (dma_off[14:2] == 13'h10A4);// 0x04290-0x04293
 wire io_printer= io_lp | io_pr_csr | io_pr_ptr | io_pr_ini;
-wire io_dsp_hst= sel_io && (io_off[16:13] == 4'h4);             // 0x08000-0x09fff DSP Host Port
-wire io_ds_csr = sel_io && (io_off[16:2]  == 15'h0034);         // 0x000d0-0x000d3 CHANNEL_DSP CSR
-wire io_ds_ptr = sel_io && (io_off[16:4]  == 13'h40D);          // 0x040d0-0x040df CHANNEL_DSP ptrs
-wire io_ds_ini = sel_io && (io_off[16:2]  == 15'h10B4);         // 0x042d0-0x042d3 CHANNEL_DSP init
+wire io_dsp_hst= sel_io && (io_off[16:13] == 4'h4);              // 0x08000-0x09fff DSP Host Port
+wire io_ds_csr = sel_io && in_dma && (dma_off[14:2] == 13'h0034);// 0x000d0-0x000d3 CHANNEL_DSP CSR
+wire io_ds_ptr = sel_io && in_dma && (dma_off[14:4] == 11'h40D); // 0x040d0-0x040df CHANNEL_DSP ptrs
+wire io_ds_ini = sel_io && in_dma && (dma_off[14:2] == 13'h10B4);// 0x042d0-0x042d3 CHANNEL_DSP init
 wire io_dsp    = io_dsp_hst | io_ds_csr | io_ds_ptr | io_ds_ini;
-wire io_mm_csr = sel_io && (io_off[16:5] == 12'h00E) && (io_off[3:2] == 2'b00); // 0x001C0/0x001D0
-wire io_mm_ptr = sel_io && (io_off[16:5] == 12'h20E);                           // 0x041C0-0x041DF
-wire io_mm_ini = sel_io && (io_off[16:5] == 12'h21E) && (io_off[3:2] == 2'b00); // 0x043C0/0x043D0
+wire io_mm_csr = sel_io && in_dma && (dma_off[14:5] == 10'h00E) && (dma_off[3:2] == 2'b00); // 0x001C0/0x001D0
+wire io_mm_ptr = sel_io && in_dma && (dma_off[14:5] == 10'h20E);                            // 0x041C0-0x041DF
+wire io_mm_ini = sel_io && in_dma && (dma_off[14:5] == 10'h21E) && (dma_off[3:2] == 2'b00); // 0x043C0/0x043D0
 wire io_m2m    = io_mm_csr | io_mm_ptr | io_mm_ini;
-wire io_scc_csr= sel_io && (io_off[16:2] == 15'h0030);          // 0x000c0-0x000c3
-wire io_scc_ptr= sel_io && (io_off[16:4] == 13'h40C);           // 0x040c0-0x040cf
-wire io_scc_ini= sel_io && (io_off[16:2] == 15'h10B0);          // 0x042c0-0x042c3
+wire io_scc_csr= sel_io && in_dma && (dma_off[14:2] == 13'h0030);// 0x000c0-0x000c3
+wire io_scc_ptr= sel_io && in_dma && (dma_off[14:4] == 11'h40C); // 0x040c0-0x040cf
+wire io_scc_ini= sel_io && in_dma && (dma_off[14:2] == 13'h10B0);// 0x042c0-0x042c3
 wire io_scc_dma= io_scc_csr | io_scc_ptr | io_scc_ini;
-wire io_dma   = sel_io && (io_off[16:12] < 5'h05) && !io_enet && !io_mo && !io_snd && !io_sndin && !io_scsi && !io_printer && !io_dsp && !io_m2m && !io_scc_dma; // 0x00000-0x04FFF
-wire io_intc  = sel_io && (io_off[16:12] == 5'h07);             // 0x07000-0x07FFF
-wire io_scr1  = sel_io && (io_off[16:11] == 6'h18);             // 0x0c000-0x0c7ff
-wire io_sid   = sel_io && (io_off[16:11] == 6'h19);             // 0x0c800-0x0cfff
-wire io_scr2  = sel_io && (io_off[16:11] == 6'h1A);             // 0x0d000-0x0d7ff
-wire io_timer = sel_io && (io_off[16:12] == 5'h16);             // 0x16000-0x16fff
-wire io_scc   = sel_io && (io_off[16:3]  == 14'h3000);          // 0x18000-0x18007
-wire io_esp   = sel_io && (io_off[16:6]  == 11'h500);           // 0x14000-0x1403f
-wire io_flp   = sel_io && (io_off[16:4]  == 13'h1410);          // 0x14100-0x1410f
-wire io_evt   = sel_io && (io_off[16:12] == 5'h1a);             // 0x1a000-0x1afff
+wire io_dma   = sel_io && in_dma && !io_off[13] && !io_enet && !io_mo && !io_snd && !io_sndin && !io_scsi && !io_printer && !io_dsp && !io_m2m && !io_scc_dma; // 0x00000-0x01FFF & 0x04000-0x05FFF
+wire io_intc  = sel_io && (io_off[16:12] == 5'h07);              // 0x07000-0x07FFF
+wire io_scr1  = sel_io && (io_off[16:11] == 6'h18);              // 0x0c000-0x0c7ff
+wire io_sid   = sel_io && (io_off[16:11] == 6'h19);              // 0x0c800-0x0cfff
+wire io_scr2  = sel_io && (io_off[16:12] == 5'h0D);              // 0x0d000-0x0dfff
+wire io_bright= sel_io && (io_off[16:13] == 4'h8);               // 0x10000-0x11fff Brightness (mask 0x1e003)
+wire io_timer = sel_io && (io_off[16:13] == 4'hB);               // 0x16000-0x17fff
+wire io_scc   = sel_io && (io_off[16:13] == 4'hC) && (io_off[8:3] == 6'd0); // 0x18000-0x18007 (mask 0x1e1ff)
+wire io_esp   = sel_io && (io_off[16:13] == 4'hA) && !io_off[8] && (!io_off[5] || (io_off[3:1] == 3'b000)); // 0x14000-0x14031
+wire io_flp   = sel_io && (io_off[16:13] == 4'hA) && io_off[8] && !io_off[5]; // 0x14100-0x14108
+wire io_evt   = sel_io && (io_off[16:13] == 4'hD);               // 0x1a000-0x1bfff
 wire io_scr   = io_scr1 | io_sid | io_scr2;
 
 wire [15:0] scr_rdata, intc_rdata, timer_rdata, dma_rdata, scc_rdata, esp_rdata, enet_rdata, mo_rdata, snd_rdata;
@@ -1035,14 +1084,117 @@ always @(posedge clk) begin
 	else begin
 		us_presc <= us_tick ? 1'd0 : us_presc + 1'd1;
 		if (us_tick) us_counter <= us_counter + 1'd1;
-		if (io_evt && !is_write && !cpu_addr[1]) evt_latch <= us_counter;
+		if (io_evt && !is_write && !cpu_addr[1] && lanes[1]) evt_latch <= us_counter;
 		if (io_evt && is_write) us_counter <= 0;
 	end
 end
 
-wire [15:0] evt_rdata = cpu_addr[1] ? evt_latch[15:0] : {12'd0, us_counter[19:16]};
+wire [7:0] bright_wbyte = (lanes[1] ? cpu_dout[15:8] : 8'h00) | (lanes[0] ? cpu_dout[7:0] : 8'h00);
+always @(posedge clk) begin
+	if (dev_reset) begin
+		bright_reg   <= 7'h50;
+		bright_pend  <= 2'd0;
+		bright_hi_nz <= 1'b0;
+	end else if (io_bright && is_write) begin
+		if (!cpu_addr[1]) begin
+			if (lanes == 2'b11 && bright_wbyte == 8'h00) begin
+				bright_pend  <= 2'd3;
+				bright_hi_nz <= 1'b0;
+			end else begin
+				bright_pend  <= 2'd0;
+				bright_hi_nz <= (lanes == 2'b11);
+				bright_reg   <= bright_wbyte[6:0];
+			end
+		end else begin
+			bright_pend <= 2'd0;
+			if (!bright_hi_nz) bright_reg <= bright_wbyte[6:0];
+			else               bright_reg <= bright_reg | bright_wbyte[6:0];
+			bright_hi_nz <= 1'b0;
+		end
+	end else if (bright_pend != 2'd0) begin
+		bright_pend <= bright_pend - 2'd1;
+		if (bright_pend == 2'd1) bright_reg <= 7'd0;
+	end
+end
+
+wire [15:0] bright_rdata = cpu_addr[1] ? {8'h00, 1'b0, bright_reg} : {1'b0, bright_reg, 8'h00};
+wire [15:0] evt_rdata = cpu_addr[1] ? evt_latch[15:0] :
+                        {12'd0, (lanes[1] ? us_counter[19:16] : evt_latch[19:16])};
+
+// Memory Timing registers (0x02006010..0x02006014, written by Boot ROM POST)
+reg [7:0] mem_tim [0:4];
+always @(posedge clk) begin
+	if (dev_reset) begin
+		mem_tim[0] <= 8'h00; mem_tim[1] <= 8'h00; mem_tim[2] <= 8'h00;
+		mem_tim[3] <= 8'h00; mem_tim[4] <= 8'h00;
+	end else if (io_memtim && is_write) begin
+		case (io_off[3:1])
+		3'd0: begin
+			if (lanes[1]) mem_tim[0] <= cpu_dout[15:8];
+			if (lanes[0]) mem_tim[1] <= cpu_dout[7:0];
+		end
+		3'd1: begin
+			if (lanes[1]) mem_tim[2] <= cpu_dout[15:8];
+			if (lanes[0]) mem_tim[3] <= cpu_dout[7:0];
+		end
+		3'd2: if (lanes[1]) mem_tim[4] <= cpu_dout[15:8];
+		default: ;
+		endcase
+	end
+end
+wire [15:0] memtim_rdata = (io_off[3:1] == 3'd0) ? {mem_tim[0], mem_tim[1]} :
+                           (io_off[3:1] == 3'd1) ? {mem_tim[2], mem_tim[3]} :
+                           (io_off[3:1] == 3'd2) ? {mem_tim[4], 8'h00} : 16'h0000;
+
+// NeXTbus Interface Chip (NBIC, Previous src/nbic.c):
+//   0x02020000..3 : Control (R/W, reset 0x00000000)
+//   0x02020004..7 : ID (W-only, reset 0x80000000 = NBIC_ID_VALID; reads Bus-Error)
+//   0xF0FFFFE8..B : Slot 0 Interrupt Status (R-only, 0x00; writes Bus-Error)
+//   0xF0FFFFEC..F : Slot 0 Interrupt Mask (R/W byte 0)
+//   0xF0FFFFF0..F : Slot 0 Board ID bytes 0..3 at +0, +4, +8, +12 (R-only; writes Bus-Error)
+reg [31:0] nbic_ctrl;
+reg [31:0] nbic_id;
+reg  [7:0] nbic_intmask;
+always @(posedge clk) begin
+	if (dev_reset) begin
+		nbic_ctrl    <= 32'h0000_0000;
+		nbic_id      <= 32'h8000_0000;
+		nbic_intmask <= 8'h00;
+	end else if (sel_nbic && is_write) begin
+		if (cpu_addr[31:16] == 16'h0202) begin
+			if (!cpu_addr[2]) begin
+				if (!cpu_addr[1]) begin
+					if (lanes[1]) nbic_ctrl[31:24] <= cpu_dout[15:8];
+					if (lanes[0]) nbic_ctrl[23:16] <= cpu_dout[7:0];
+				end else begin
+					if (lanes[1]) nbic_ctrl[15:8]  <= cpu_dout[15:8];
+					if (lanes[0]) nbic_ctrl[7:0]   <= cpu_dout[7:0];
+				end
+			end else begin
+				if (!cpu_addr[1]) begin
+					if (lanes[1]) nbic_id[31:24] <= cpu_dout[15:8];
+					if (lanes[0]) nbic_id[23:16] <= cpu_dout[7:0];
+				end else begin
+					if (lanes[1]) nbic_id[15:8]  <= cpu_dout[15:8];
+					if (lanes[0]) nbic_id[7:0]   <= cpu_dout[7:0];
+				end
+			end
+		end else if ((cpu_addr[4:2] == 3'b011) && !cpu_addr[1] && lanes[1]) begin
+			nbic_intmask <= cpu_dout[15:8];
+		end
+	end
+end
+wire [7:0] nbic_slot_b0 = (cpu_addr[4:2] == 3'b011) ? nbic_intmask   :
+                          (cpu_addr[4:2] == 3'b100) ? nbic_id[31:24] :
+                          (cpu_addr[4:2] == 3'b101) ? nbic_id[23:16] :
+                          (cpu_addr[4:2] == 3'b110) ? nbic_id[15:8]  :
+                          (cpu_addr[4:2] == 3'b111) ? nbic_id[7:0]   : 8'h00;
+assign nbic_rdata = (cpu_addr[31:16] == 16'h0202)
+                    ? (cpu_addr[1] ? nbic_ctrl[15:0] : nbic_ctrl[31:16])
+                    : (cpu_addr[1] ? 16'h0000 : {nbic_slot_b0, 8'h00});
 
 assign io_rdata = io_enet  ? enet_rdata :
+                  io_memtim ? memtim_rdata :
                   io_mo    ? mo_rdata :
                   io_snd   ? snd_rdata :
                   io_sndin ? sndin_rdata :
@@ -1053,6 +1205,7 @@ assign io_rdata = io_enet  ? enet_rdata :
                   io_dma   ? dma_rdata :
                   io_intc  ? intc_rdata :
                   io_scr   ? scr_rdata :
+                  io_bright ? bright_rdata :
                   io_timer ? timer_rdata :
                   (io_scc | io_scc_dma) ? scc_rdata :
                   io_esp   ? esp_rdata :
@@ -1085,11 +1238,14 @@ always @(posedge clk)
 wire floppy_image_valid = (fimg_size == 64'd737280)  ||
                            (fimg_size == 64'd1474560) ||
                            (fimg_size == 64'd2949120);
-reg [1:0] floppy_mounted_v = 2'b00;
+wire [1:0] flp_eject_stb;
+reg  [1:0] floppy_mounted_v = 2'b00;
 integer fmk;
 always @(posedge clk)
-	for (fmk = 0; fmk < 2; fmk = fmk + 1)
+	for (fmk = 0; fmk < 2; fmk = fmk + 1) begin
 		if (fimg_mounted[fmk]) floppy_mounted_v[fmk] <= floppy_image_valid;
+		else if (flp_eject_stb[fmk]) floppy_mounted_v[fmk] <= 1'b0;
+	end
 
 wire floppy_mounted = |floppy_mounted_v;
 
@@ -1105,9 +1261,12 @@ next_scr #(.CLK_HZ(CLK_HZ), .CLK_REAL_HZ(CLK_REAL_HZ)) scr
 	.be(lanes),
 	.wdata(cpu_dout),
 	.rdata(scr_rdata),
-	.scr1(32'h00012052),         // 25MHz NeXTcube 68040, 100ns memory
+	.scr1(32'h00012002),         // 25MHz NeXTcube 68040, 100ns memory (sysReg.c:54)
 	.boot_sel(boot_sel),
 	.verbose_boot(verbose_boot),
+	.pot_on(pot_on),
+	.ram_cfg(ram_cfg),
+	.rom_mac(rom_mac),
 	.ts_host(ts_host),
 	.floppy_mounted(floppy_mounted),
 	.sd_lower_mounted(sd_lower_mounted),
@@ -1118,13 +1277,16 @@ next_scr #(.CLK_HZ(CLK_HZ), .CLK_REAL_HZ(CLK_REAL_HZ)) scr
 	.softint2(softint2),
 	.scr2_0_out(scr2_0),
 	.scr2_3_out(scr2_3),
+	.rtc_powerdown(rtc_powerdown),
+	.nv_present(nv_present),
 	.nv_active(nv_active),
 	.nv_addr(nv_addr),
 	.nv_wdata(nv_wdata),
 	.nv_we(nv_we),
 	.nv_rdata(nv_rdata),
 	.nv_loaded(nv_loaded),
-	.nv_dirty(nv_dirty)
+	.nv_dirty(nv_dirty),
+	.nv_owned(nv_owned)
 );
 
 // hardclock
@@ -1153,12 +1315,14 @@ next_dma_stub dma
 	.clk(clk),
 	.reset(dev_reset),
 	.sel(io_dma),
-	.addr(io_off[14:0]),
+	.addr(dma_off),
 	.we(is_write),
 	.be(lanes),
 	.wdata(cpu_dout),
 	.rdata(dma_rdata),
 	.vbl(vbl),
+	.vid_blk_stb(vid_blk_stb),
+	.vid_blk(vid_blk),
 	.vid_int_set(vid_int_set),
 	.vid_int_clr(vid_int_clr)
 );
@@ -1168,7 +1332,7 @@ next_enet_dma #(.CLK_HZ(CLK_HZ)) enet
 	.clk(clk),
 	.reset(dev_reset),
 	.sel(io_enet),
-	.addr(io_off[14:0]),
+	.addr((io_off[16:12] == 5'h06) ? {10'h300, io_off[4:0]} : dma_off),
 	.we(is_write),
 	.be(lanes),
 	.wdata(cpu_dout),
@@ -1196,6 +1360,9 @@ next_enet_dma #(.CLK_HZ(CLK_HZ)) enet
 	.brx_data(brx_data),
 	.brx_ready(brx_ready),
 	.enet_mac(enet_mac),
+	.enet_rx_mode(enet_rx_mode),
+	.enet_mac_valid(enet_mac_valid),
+	.enet_mac_stb(enet_mac_stb),
 	.int_en_tx(int_en_tx),
 	.int_en_rx(int_en_rx),
 	.int_en_tx_dma(int_en_tx_dma),
@@ -1250,6 +1417,8 @@ next_kms_snd #(.CLK_HZ(CLK_HZ), .CLK_REAL_HZ(CLK_REAL_HZ)) kms_snd
 	.ps2_key(ps2_key),
 	.ps2_mouse(ps2_mouse),
 	.swap_cmd_alt(swap_cmd_alt),
+	.osd_power(osd_power),
+	.osd_nmi(osd_nmi),
 	.sel_kms(io_kms),
 	.sel_csr(io_sn_csr),
 	.sel_sptr(1'b0),
@@ -1275,6 +1444,7 @@ next_kms_snd #(.CLK_HZ(CLK_HZ), .CLK_REAL_HZ(CLK_REAL_HZ)) kms_snd
 	.int_keymouse(int_keymouse),
 	.int_nmi(int_nmi),
 	.int_power(int_power),
+	.soft_reset(kms_soft_reset),
 	.audio_l(kms_l),
 	.audio_r(kms_r)
 );
@@ -1283,8 +1453,10 @@ next_kms_snd #(.CLK_HZ(CLK_HZ), .CLK_REAL_HZ(CLK_REAL_HZ)) kms_snd
 wire signed [15:0] kms_l, kms_r, cd_l, cd_r, dsp_ssi_l, dsp_ssi_r;
 wire signed [17:0] mix_l = {{2{kms_l[15]}}, kms_l} + {{2{cd_l[15]}}, cd_l} + {{2{dsp_ssi_l[15]}}, dsp_ssi_l};
 wire signed [17:0] mix_r = {{2{kms_r[15]}}, kms_r} + {{2{cd_r[15]}}, cd_r} + {{2{dsp_ssi_r[15]}}, dsp_ssi_r};
-assign audio_l = (mix_l > 18'sd32767) ? 16'h7FFF : (mix_l < -18'sd32768) ? 16'h8000 : mix_l[15:0];
-assign audio_r = (mix_r > 18'sd32767) ? 16'h7FFF : (mix_r < -18'sd32768) ? 16'h8000 : mix_r[15:0];
+always @(posedge clk) begin
+	audio_l <= (mix_l > 18'sd32767) ? 16'sh7FFF : (mix_l < -18'sd32768) ? 16'sh8000 : mix_l[15:0];
+	audio_r <= (mix_r > 18'sd32767) ? 16'sh7FFF : (mix_r < -18'sd32768) ? 16'sh8000 : mix_r[15:0];
+end
 
 generate if (SND_IN_EN != 0) begin : g_snd_in
 	next_snd_in #(.CLK_REAL_HZ(CLK_REAL_HZ)) snd_in
@@ -1329,6 +1501,8 @@ next_printer #(.CLK_HZ(CLK_HZ)) printer
 	.be(lanes),
 	.wdata(cpu_dout),
 	.rdata(pr_rdata),
+	.printer_en(printer_en),
+	.paper_a4(paper_a4),
 	.m_req(pr_m_req),
 	.m_we(pr_m_we),
 	.m_addr(pr_m_addr),
@@ -1406,7 +1580,8 @@ next_floppy #(.CLK_HZ(CLK_HZ)) floppy
 	.sd_buff_addr(fsd_buff_addr),
 	.sd_buff_dout(fsd_buff_dout),
 	.sd_buff_din(fsd_buff_din),
-	.sd_buff_wr(fsd_buff_wr)
+	.sd_buff_wr(fsd_buff_wr),
+	.eject_stb(flp_eject_stb)
 );
 
 // SCSI controller, disk target and DMA channel
@@ -1421,7 +1596,7 @@ next_scsi #(.CLK_HZ(CLK_HZ), .CD_UNITS(6'b001000)) scsi   // target 3 is the CD-
 	.sel_sptr(1'b0),
 	.sel_ptr(io_sc_ptr),
 	.sel_ini(io_sc_ini),
-	.addr(io_off[5:0]),
+	.addr(io_esp ? {io_off[5], 1'b0, io_off[3:0]} : io_off[5:0]),
 	.we(is_write),
 	.be(lanes),
 	.wdata(cpu_dout),
@@ -1459,14 +1634,15 @@ next_scsi #(.CLK_HZ(CLK_HZ), .CD_UNITS(6'b001000)) scsi   // target 3 is the CD-
 	.sd_buff_wr(sd_buff_wr),
 	.sd_busy(scsi_sd_busy),
 	.sd_hold(ca_req | ca_act),
-	.cd_fwd_stb(cd_fwd_stb)
+	.cd_fwd_stb(cd_fwd_stb),
+	.cd_rst_stb(cd_rst_stb)
 );
 
 // The CD-ROM's audio front end shares the CD-ROM slot with the target:
 // while it owns the channel the slot sees its frame request.
 wire  [2:0] scsi_sd_unit;
 wire [31:0] scsi_sd_lba, ca_lba;
-wire        scsi_sd_rd, scsi_sd_busy, ca_req, ca_act, ca_rd, cd_fwd_stb;
+wire        scsi_sd_rd, scsi_sd_busy, ca_req, ca_act, ca_rd, cd_fwd_stb, cd_rst_stb;
 wire  [5:0] ca_blk_cnt;
 assign sd_unit    = ca_act ? 3'd3 : scsi_sd_unit;
 assign sd_lba     = ca_act ? ca_lba : scsi_sd_lba;
@@ -1479,7 +1655,7 @@ next_cd_audio #(.CLK_HZ(CLK_REAL_HZ)) cd_audio
 	.rst(dev_reset),
 	.mounted(cd_mounted),
 	.fwd_stb(cd_fwd_stb),
-	.stop_stb(1'b0),
+	.stop_stb(cd_rst_stb),
 	.scsi_busy(scsi_sd_busy),
 	.ch_req(ca_req),
 	.ch_act(ca_act),
@@ -1498,8 +1674,8 @@ next_cd_audio #(.CLK_HZ(CLK_REAL_HZ)) cd_audio
 reg cd_mounted = 0;
 always @(posedge clk) if (img_mounted[3]) cd_mounted <= (img_size != 0);
 
-// Motorola DSP56001 + Host Port + CHANNEL_DSP DMA + 24 KB (8Kx24) external SRAM
-next_dsp56001 #(.CLK_REAL_HZ(CLK_REAL_HZ), .EXT_AW(13)) dsp
+// Motorola DSP56001 + Host Port + CHANNEL_DSP DMA + 24/96 KB (32Kx24) external SRAM
+next_dsp56001 #(.CLK_REAL_HZ(CLK_REAL_HZ), .EXT_AW(15)) dsp
 (
 	.clk(clk),
 	.reset(dev_reset),
@@ -1518,6 +1694,7 @@ next_dsp56001 #(.CLK_REAL_HZ(CLK_REAL_HZ), .EXT_AW(13)) dsp
 	.scr2_dsp_mode(~scr2_0[4:3]),
 	.scr2_dsp_int_en(scr2_3[6]),
 	.scr2_dsp_mem_dis(scr2_3[5]),
+	.dsp_ram96(dsp_ram96),
 	.bmap_hreq_en(bmap_dsp_hreq_en),
 	.bmap_txdn_en(bmap_dsp_txdn_en),
 	.m_req(ds_m_req),
@@ -1528,7 +1705,7 @@ next_dsp56001 #(.CLK_REAL_HZ(CLK_REAL_HZ), .EXT_AW(13)) dsp
 	.m_dout(ram_dout),
 	.m_ack(ds_m_ack),
 	.m_err(ds_m_err),
-	.audio_in(audio_in),
+	.audio_in(audio_in_wb),
 	.ssi_audio_l(dsp_ssi_l),
 	.ssi_audio_r(dsp_ssi_r),
 	.int_dsp_l3(int_dsp_l3),
@@ -1564,8 +1741,16 @@ next_scc #(.CLK_HZ(CLK_REAL_HZ)) scc_dev
 	.int_scc_dma(int_scc_dma),
 	.txd_a(scc_txd_a),
 	.rxd_a(scc_rxd_a),
+	.ctsa_n(scc_cts_a_n),
+	.dcda_n(scc_dcd_a_n),
+	.rtsa_n(scc_rts_a_n),
+	.dtra_n(scc_dtr_a_n),
 	.txd_b(scc_txd_b),
-	.rxd_b(scc_rxd_b)
+	.rxd_b(scc_rxd_b),
+	.ctsb_n(scc_cts_b_n),
+	.dcdb_n(scc_dcd_b_n),
+	.rtsb_n(scc_rts_b_n),
+	.dtrb_n(scc_dtr_b_n)
 );
 
 // BMAP
@@ -1582,18 +1767,22 @@ next_bmap bmap
 	.tpe_link(enet_connected),
 	.tpe_select(bmap_tpe_select),
 	.dsp_hreq_en(bmap_dsp_hreq_en),
-	.dsp_txdn_en(bmap_dsp_txdn_en)
+	.dsp_txdn_en(bmap_dsp_txdn_en),
+	.soft_reset(bmap_soft_reset),
+	.busy(bmap_busy)
 );
 
 // interrupt controller
 reg soft1_d, soft2_d, scsi_d, flp_d, power_d;
 reg entx_d, enrx_d, entxd_d, enrxd_d, disk_d, diskd_d, sndo_d, sndd_d, km_d, nmi_d;
 reg scsid_d;
-reg pr_d, prd_d, sndi_d, r2md_d, m2rd_d, scc_d, sccd_d;
+reg pr_d, prd_d, sndi_d, r2md_d, m2rd_d, scc_d, sccd_d, rem_d;
 reg dspl3_d, dspl4_d, dspd_d;
+wire int_remote = scr2_0[2];
 always @(posedge clk) begin
 	soft1_d <= softint1;
 	soft2_d <= softint2;
+	rem_d   <= int_remote;
 	power_d <= dev_reset ? 1'b0 : int_power;
 	scsi_d  <= esp_int_scsi;
 	flp_d   <= int_floppy;
@@ -1636,6 +1825,7 @@ wire [31:0] int_set =
 	({31'd0, esp_int_scsi & ~scsi_d} << 12) |
 	({31'd0, int_disk & ~disk_d} << 13) |
 	({31'd0, int_dsp_l4 & ~dspl4_d} << 14) |
+	({31'd0, int_remote & ~rem_d} << 16) |
 	({31'd0, int_scc & ~scc_d} << 17) |
 	({31'd0, int_r2m_dma & ~r2md_d} << 18) |
 	({31'd0, int_m2r_dma & ~m2rd_d} << 19) |
@@ -1666,6 +1856,7 @@ wire [31:0] int_clr =
 	({31'd0, ~esp_int_scsi & scsi_d} << 12) |
 	({31'd0, ~int_disk & disk_d} << 13) |
 	({31'd0, ~int_dsp_l4 & dspl4_d} << 14) |
+	({31'd0, ~int_remote & rem_d} << 16) |
 	({31'd0, ~int_scc & scc_d} << 17) |
 	({31'd0, ~int_r2m_dma & r2md_d} << 18) |
 	({31'd0, ~int_m2r_dma & m2rd_d} << 19) |

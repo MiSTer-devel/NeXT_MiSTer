@@ -14,18 +14,83 @@ module next_audio_adc #(
 )(
 	input                    clk,
 	input                    reset,
+	input              [1:0] boost,
 	inout              [3:0] ADC_BUS,
-	output reg signed [15:0] audio_in
+	output reg signed [15:0] audio_in,
+	output reg signed [15:0] audio_in_wb
 );
 
-wire [11:0] raw;
-wire        raw_sync;
-ltc2308 #(
-	.NUM_CH(1), .ADC_RATE(8012*8), .CLK_RATE(CLK_REAL_HZ),
-	.SCK_DIV(2), .CONV_WAIT_NS(2000), .LONG_CONVST(1)
-) adc (
-	.clk(clk), .reset(reset), .ADC_BUS(ADC_BUS), .dout(raw), .dout_sync(raw_sync)
-);
+localparam [31:0] ADC_RATE = 32'(8012 * 8);
+localparam [63:0] TCONV64  = (64'(CLK_REAL_HZ) * 64'd2000 + 64'd999999999) / 64'd1000000000;
+localparam  [7:0] TCONV    = TCONV64[7:0];
+
+reg  [11:0] raw;
+reg         raw_sync;
+reg         adc_sck;
+reg         adc_convst;
+reg   [5:0] adc_cfg;
+reg  [31:0] adc_sum;
+reg   [7:0] adc_tconv;
+reg   [3:0] adc_bitcnt;
+reg  [10:0] adc_in;
+reg         adc_div;
+
+wire        adc_sdi      = ADC_BUS[2];
+wire [31:0] adc_next_sum = adc_sum + ADC_RATE;
+assign ADC_BUS[3] = adc_sck;
+assign ADC_BUS[1] = adc_cfg[5];
+assign ADC_BUS[0] = adc_convst;
+
+always @(posedge clk) begin
+	if (reset) begin
+		adc_sum    <= 32'd0;
+		adc_tconv  <= 8'd0;
+		adc_bitcnt <= 4'd0;
+		adc_sck    <= 1'b0;
+		adc_cfg    <= 6'd0;
+		adc_convst <= 1'b0;
+		adc_div    <= 1'b0;
+		adc_in     <= 11'd0;
+		raw        <= 12'd0;
+		raw_sync   <= 1'b0;
+	end else begin
+		adc_sum <= adc_next_sum;
+		if (adc_next_sum >= CLK_REAL_HZ) begin
+			adc_sum    <= adc_next_sum - CLK_REAL_HZ;
+			adc_tconv  <= TCONV;
+			adc_convst <= 1'b1;
+			adc_bitcnt <= 4'd12;
+			adc_cfg    <= 6'b100010;
+			raw_sync   <= ~raw_sync;
+		end
+
+		if (adc_tconv != 8'd0) begin
+			adc_tconv <= adc_tconv - 8'd1;
+			if (adc_tconv == 8'd1) begin
+				adc_convst <= 1'b0;
+				adc_div    <= 1'b1;
+			end
+		end else if (adc_bitcnt != 4'd0 || adc_sck) begin
+			if (adc_div) begin
+				adc_div <= 1'b0;
+			end else begin
+				adc_div <= 1'b1;
+				adc_sck <= ~adc_sck;
+				if (adc_sck) begin
+					adc_cfg <= {adc_cfg[4:0], 1'b0};
+				end else begin
+					adc_in     <= {adc_in[9:0], adc_sdi};
+					adc_bitcnt <= adc_bitcnt - 4'd1;
+					if (adc_bitcnt == 4'd1)
+						raw <= {adc_in, adc_sdi};
+				end
+			end
+		end else begin
+			adc_sck <= 1'b0;
+			adc_div <= 1'b0;
+		end
+	end
+end
 
 reg               sync_d;
 reg         [1:0] warmup;
@@ -34,6 +99,8 @@ reg signed [24:0] bias;
 wire signed [24:0] raw_fixed  = $signed({1'b0, raw, 12'd0});
 wire signed [24:0] bias_error = raw_fixed - bias;
 wire signed [12:0] centered   = $signed({1'b0, raw}) - $signed({1'b0, bias[23:12]});
+reg  signed [12:0] prev_centered;
+wire signed [13:0] wb_sum     = {centered[12], centered} + {prev_centered[12], prev_centered};
 
 reg         [2:0] count;
 reg         [8:0] write_pos, filled, base, available, tap;
@@ -100,14 +167,34 @@ initial begin
 	// END GENERATED FIR COEFFICIENTS
 end
 
-function automatic signed [15:0] pcm_clip(input signed [39:0] value);
+function automatic signed [15:0] pcm_clip(input signed [39:0] value, input [1:0] gain_sel);
 	reg signed [40:0] rounded;
 	begin
-		// Q19 filter gain and x8 PCM scaling: shift 16, round half away from 0, saturate.
-		rounded = ($signed({value[39], value}) + (value[39] ? 41'sd32767 : 41'sd32768)) >>> 16;
+		// Q19 filter gain: 0 = 0 dB (>>>15), 1 = +6 dB (>>>14), 2 = +12 dB (>>>13), 3 = -6 dB (>>>16)
+		case (gain_sel)
+			2'd0: rounded = ($signed({value[39], value}) + (value[39] ? 41'sd16383 : 41'sd16384)) >>> 15;
+			2'd1: rounded = ($signed({value[39], value}) + (value[39] ? 41'sd8191  : 41'sd8192))  >>> 14;
+			2'd2: rounded = ($signed({value[39], value}) + (value[39] ? 41'sd4095  : 41'sd4096))  >>> 13;
+			2'd3: rounded = ($signed({value[39], value}) + (value[39] ? 41'sd32767 : 41'sd32768)) >>> 16;
+		endcase
 		if (rounded > 41'sd32767) pcm_clip = 16'sh7fff;
 		else if (rounded < -41'sd32768) pcm_clip = 16'sh8000;
 		else pcm_clip = rounded[15:0];
+	end
+endfunction
+
+function automatic signed [15:0] wb_clip(input signed [13:0] wbs, input [1:0] gain_sel);
+	reg signed [18:0] scaled;
+	begin
+		case (gain_sel)
+			2'd0: scaled = $signed({{2{wbs[13]}}, wbs, 3'b000});
+			2'd1: scaled = $signed({wbs[13],      wbs, 4'b0000});
+			2'd2: scaled = $signed({              wbs, 5'b00000});
+			2'd3: scaled = $signed({{3{wbs[13]}}, wbs, 2'b00});
+		endcase
+		if (scaled > 19'sd32767) wb_clip = 16'sh7fff;
+		else if (scaled < -19'sd32768) wb_clip = 16'sh8000;
+		else wb_clip = scaled[15:0];
 	end
 endfunction
 
@@ -134,6 +221,7 @@ always @(posedge clk) begin
 		write_pos <= 0; filled <= 0; base <= 0; available <= 0; tap <= 0;
 		busy <= 0; read_valid <= 0; read_last <= 0; read_present <= 0;
 		product_valid <= 0; acc_clear <= 1'b1; audio_in <= 0;
+		prev_centered <= 0; audio_in_wb <= 0;
 	end else begin
 		sync_d        <= raw_sync;
 		read_valid    <= busy;
@@ -147,7 +235,7 @@ always @(posedge clk) begin
 		if (product_valid) begin
 			acc_clear <= 1'b0;
 			if (product_last) begin
-				audio_in    <= pcm_clip(sum);
+				audio_in    <= pcm_clip(sum, boost);
 				audio_valid <= 1'b1;
 			end
 		end
@@ -157,6 +245,8 @@ always @(posedge clk) begin
 			else if (!have_bias) begin bias <= raw_fixed; have_bias <= 1'b1; end
 			else begin
 				bias <= bias + (bias_error >>> 10);
+				prev_centered <= centered;
+				audio_in_wb   <= wb_clip(wb_sum, boost);
 				history[write_pos] <= centered;
 				write_pos <= write_pos + 9'd1;
 				if (filled < 9'd321) filled <= filled + 9'd1;

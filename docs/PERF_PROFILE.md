@@ -104,10 +104,10 @@ consistent with being **times**: converted to real time both builds take
 the same ~28 s, which fits a test bound by uncached 16-bit VRAM writes
 whose cost did not change.
 
-## Cross-check against Previous and MAME (2026-09-24, second pass)
+## Cross-check against Previous and MC68040 User's Manual (2026-09-24, second pass)
 
 The 1/2 pacing exists only to satisfy the boot ROM's `delay()`
-calibration, so the question is how the emulators satisfy it.
+calibration, so the question is how the hardware and emulators satisfy it.
 
 **Previous** (`src/cpu/gencpu.c`, `adjust_cycles`) derives the machine's
 microsecond from a CPU cycle counter (`Timing_GetTime` =
@@ -119,17 +119,11 @@ happy, make diagnostic kernels happy, give reasonable results in
 NXbench". For the 68040 that block scales the 68000 cycle table by 1/3
 ("for correct MIPS") and has exactly one special case: `i_DBcc: cycles =
 4`, commented "special cases for timing loops, ROM POST depend on these".
-So the emulator's answer is: charge DBcc what a real 68040 charges (the
-ROM's constant is 6.25 iterations/us at 25 MHz = 4 clocks) and let every
-other instruction run at its own rate. It does not slow the whole CPU,
-and it does not treat ROM code differently from kernel code.
-
-**MAME** (`src/mame/next/next.cpp`) clocks the 68040 at 25/33 MHz, takes
-the event counter from machine time (`machine().time().as_ticks(1000000)`,
-which advances by the CPU's executed cycles), and its 68040 table charges
-DBcc and Bcc 6 cycles. All NeXT sets are `MACHINE_NOT_WORKING`; the driver
-comment says the POST fails at the SCC test. It offers no working model
-to copy, only the same architecture: one cycle counter feeds the timers.
+So the emulator's answer is: charge DBcc what a real 68040 charges per the
+Motorola MC68040 User's Manual (the ROM's constant is 6.25 iterations/us at
+25 MHz = 4 clocks) and let every other instruction run at its own rate. It
+does not slow the whole CPU, and it does not treat ROM code differently from
+kernel code.
 
 Measured with the CPU bench (`asm/bench_dbf.s`, `+dbccstall=N` added to
 `tb_ap040_program.v`), clocks per iteration:

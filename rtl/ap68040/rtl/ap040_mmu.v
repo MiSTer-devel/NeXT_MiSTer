@@ -39,6 +39,8 @@ module ap040_mmu
 	input      [31:0] itt1,
 	input      [31:0] dtt0,
 	input      [31:0] dtt1,
+	input             tc_we,
+	input             mmu_cfg_we,
 
 	// core side
 	input             c_req,
@@ -219,12 +221,10 @@ wire [EW-1:0] pipe_ent = hit0 ? a_w0 : hit1 ? a_w1 : hit2 ? a_w2 : a_w3;
 reg          u_valid [0:1];   // one copy per space: instruction, data
 reg    [4:0] u_row   [0:1];
 reg   [16:0] u_tag   [0:1];
-reg [EW-1:0] u_ent   [0:1];
-reg   [31:0] u_tc;
+(* ramstyle = "logic" *) reg [EW-1:0] u_ent [0:1];
 integer      ui;
 always @(posedge clk) begin
-	u_tc <= tc;
-	if (!nreset || fill_we || sweep_on || pf_req || (tc != u_tc)) begin
+	if (!nreset || fill_we || sweep_on || pf_req || tc_we) begin
 		for (ui = 0; ui < 2; ui = ui + 1) u_valid[ui] <= 0;
 	end
 	// W_FLT installs a valid nonresident ATC entry (bit 45 = h_r = 0, pa = 0 = Boot ROM).
@@ -313,7 +313,7 @@ localparam W_FLT  = 4'd9;
 localparam W_DFLT = 4'd10;
 localparam W_DROP = 4'd11;
 
-reg  [3:0] wst;
+(* syn_encoding = "user" *) reg [3:0] wst;
 reg        w_issued;
 reg        w_pt;
 reg [31:0] w_la;
@@ -873,22 +873,19 @@ wire          hn_wok   = hn_ok && !hn_wp;
 reg  [31:0]   hq_addr;
 reg           hq_instr, hq_super, hq_ok, hq_wok;
 reg  [21:0]   hq_ptag;
-reg [127:0]   ttr_q;
 always @(posedge clk) begin
 	hq_addr  <= c_hint_addr;
 	hq_instr <= c_hint_instr;
 	hq_super <= a_super;
 	hq_ptag  <= hn_pa[31:10];
-	hq_ok    <= nreset && hn_ok;
+	hq_ok    <= nreset && hn_ok && !mmu_cfg_we;
 	hq_wok   <= nreset && hn_wok;
-	ttr_q    <= {itt0, itt1, dtt0, dtt1};
 end
 assign m_hint_addr  = c_hint_addr;
 assign m_hint_instr = c_hint_instr;
 assign m_hint_ptag  = hq_ptag;
 assign m_hint_match = c_req && hq_ok && (hq_addr == c_addr) && (hq_instr == c_instr) &&
-                      (hq_super == a_super) && (tc == u_tc) &&
-                      (ttr_q == {itt0, itt1, dtt0, dtt1}) && mmu_quiet;
+                      (hq_super == a_super) && mmu_quiet;
 assign m_hint_wmatch = m_hint_match && hq_wok;
 
 endmodule

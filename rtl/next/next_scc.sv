@@ -56,8 +56,16 @@ module next_scc #(
 	// External serial lines (Channel A = ttya / MIDI 0, Channel B = ttyb / MIDI 1)
 	output            txd_a,
 	input             rxd_a,
+	input             ctsa_n,
+	input             dcda_n,
+	output            rtsa_n,
+	output            dtra_n,
 	output            txd_b,
-	input             rxd_b
+	input             rxd_b,
+	input             ctsb_n,
+	input             dcdb_n,
+	output            rtsb_n,
+	output            dtrb_n
 );
 
 //----------------------------------------------------------------------------
@@ -136,12 +144,25 @@ end else begin : g_clk_gen
 	end
 end endgenerate
 
+// 2-FF sub-divider off 4.0 MHz produces exact 2.0 MHz and 1.0 MHz external
+// MIDI ESCLK strobes and 50% duty-cycle TRxC square waves.
+reg [1:0] div_4m;
+always @(posedge clk) begin
+	if (reset) div_4m <= 2'd0;
+	else if (en_4000) div_4m <= div_4m + 2'd1;
+end
+wire en_2000   = en_4000 && div_4m[0];
+wire clk_2m_sq = div_4m[0];
+wire clk_1m_sq = div_4m[1];
+
 //----------------------------------------------------------------------------
 // Serial Interface Clock Select register (0x02018004)
 // Supports both byte accesses at +4 and 32-bit longword accesses at +4..+7
 // (matching IoMem_ReadBytePort() in Previous src/ioMem.c).
 //----------------------------------------------------------------------------
 reg  [7:0] clksel;
+reg  [1:0] clksel_pend;
+reg        clksel_hi_nz;
 reg        clk_rst;
 reg        scc_rst_n;
 
@@ -151,21 +172,52 @@ always @(posedge clk) begin
 	scc_rst_n <= !reset;
 	clk_rst   <= 1'b0;
 	if (reset) begin
-		clksel <= 8'h00;
+		clksel       <= 8'h00;
+		clksel_pend  <= 2'd0;
+		clksel_hi_nz <= 1'b0;
 	end else if (sel && addr2 && we) begin
 		if (!addr1) begin
-			if (be[1] && clksel[7] && !wdata[15]) clk_rst <= 1'b1;
-			clksel <= clk_wbyte;
+			if (be == 2'b11 && clk_wbyte == 8'h00) begin
+				// Defer all-zero upper 16-bit beat until lower beat of 32-bit write arrives
+				clksel_pend  <= 2'd3;
+				clksel_hi_nz <= 1'b0;
+			end else begin
+				clksel_pend  <= 2'd0;
+				clksel_hi_nz <= (be == 2'b11);
+				if (clksel[7] && !clk_wbyte[7]) clk_rst <= 1'b1;
+				clksel <= clk_wbyte;
+			end
 		end else begin
-			clksel <= clksel | clk_wbyte;
+			clksel_pend <= 2'd0;
+			if (!clksel_hi_nz) begin
+				if (clksel[7] && !clk_wbyte[7]) clk_rst <= 1'b1;
+				clksel <= clk_wbyte;
+			end else begin
+				clksel <= clksel | clk_wbyte;
+			end
+			clksel_hi_nz <= 1'b0;
+		end
+	end else if (clksel_pend != 2'd0) begin
+		clksel_pend <= clksel_pend - 2'd1;
+		if (clksel_pend == 2'd1) begin
+			if (clksel[7]) clk_rst <= 1'b1;
+			clksel <= 8'h00;
 		end
 	end
 end
 
 wire pclk_en  = (clksel[5:4] == 2'd3) ? en_10m  :
                 (clksel[5:4] != 2'd0) ? en_4000 : en_3684;
-wire rtxca_en = clksel[1] ? en_4000 : en_3684;
-wire rtxcb_en = clksel[3] ? en_4000 : en_3684;
+wire rtxca_en = (clksel[1:0] == 2'd0) ? en_3684 :
+                (clksel[1:0] == 2'd1) ? en_10m  :
+                (clksel[1:0] == 2'd2) ? en_4000 : en_2000;
+wire rtxcb_en = (clksel[3:2] == 2'd0) ? en_3684 :
+                (clksel[3:2] == 2'd1) ? en_10m  :
+                (clksel[3:2] == 2'd2) ? en_4000 : en_2000;
+wire trxc_a   = (clksel[1:0] == 2'd1) ? clk_1m_sq :
+                (clksel[1:0] == 2'd3) ? clk_2m_sq : 1'b0;
+wire trxc_b   = (clksel[3:2] == 2'd1) ? clk_1m_sq :
+                (clksel[3:2] == 2'd3) ? clk_2m_sq : 1'b0;
 
 //----------------------------------------------------------------------------
 // ISP CHANNEL_SCC DMA state & registers
@@ -240,11 +292,11 @@ z8530_scc #(
 	.dma_tx_req_a(dma_tx_req_a), .dma_tx_req_b(dma_tx_req_b),
 	.dma_rx_req_a(dma_rx_req_a), .dma_rx_req_b(dma_rx_req_b),
 
-	.rxca(1'b0), .txca(1'b0), .rxda(rxd_a), .txda(txd_a),
-	.ctsa_n(1'b0), .dcda_n(1'b0), .synca_n(1'b1), .rtsa_n(), .dtra_n(),
+	.rxca(trxc_a), .txca(trxc_a), .rxda(rxd_a), .txda(txd_a),
+	.ctsa_n(ctsa_n), .dcda_n(dcda_n), .synca_n(1'b1), .rtsa_n(rtsa_n), .dtra_n(dtra_n),
 
-	.rxcb(1'b0), .txcb(1'b0), .rxdb(rxd_b), .txdb(txd_b),
-	.ctsb_n(1'b0), .dcdb_n(1'b0), .syncb_n(1'b1), .rtsb_n(), .dtrb_n()
+	.rxcb(trxc_b), .txcb(trxc_b), .rxdb(rxd_b), .txdb(txd_b),
+	.ctsb_n(ctsb_n), .dcdb_n(dcdb_n), .syncb_n(1'b1), .rtsb_n(rtsb_n), .dtrb_n(dtrb_n)
 );
 
 //----------------------------------------------------------------------------
@@ -254,7 +306,7 @@ wire [31:0] ptr_q = (dma_reg == 2'd0) ? d_next  :
                     (dma_reg == 2'd1) ? d_limit :
                     (dma_reg == 2'd2) ? d_start : d_stop;
 
-assign rdata = sel     ? (addr2 ? (addr1 ? 16'h0000 : {clksel, 8'h00}) : {scc_dout, scc_dout}) :
+assign rdata = sel     ? (addr2 ? {clksel, clksel} : {scc_dout, scc_dout}) :
                sel_csr ? (addr1 ? 16'h0000 : {d_csr, 8'h00}) :
                sel_ptr ? (addr1 ? ptr_q[15:0] : ptr_q[31:16]) :
                sel_ini ? (addr1 ? d_next[15:0] : d_next[31:16]) : 16'h0000;
@@ -373,10 +425,10 @@ always @(posedge clk) begin
 					m_req <= 1'b0;
 					dst   <= D_IDLE;
 				end
-				if (csr_or[5]) d_csr[3] <= 1'b0;   // DMA_INITBUF (0x20)
 				if (csr_or[1]) d_csr[1] <= 1'b1;   // DMA_SETSUPDATE (0x02)
 				if (csr_or[0]) d_csr[0] <= 1'b1;   // DMA_SETENABLE (0x01)
-				if (csr_or[3]) d_csr[3] <= 1'b0;   // DMA_CLRCOMPLETE (0x08)
+				if (csr_or[3] && !(csr_or[1] && !d_csr[0] && !csr_or[0]))
+					d_csr[3] <= 1'b0;              // DMA_CLRCOMPLETE (0x08)
 			end
 		end
 

@@ -19,7 +19,7 @@
 //  INIT_FILE (one 4-digit hex word per line, big-endian).
 //============================================================================
 
-module next_rom #(parameter ROM_INIT_EN = 0, parameter ROM_INIT = "rom.hex")
+module next_rom #(parameter ROM_INIT_EN = 0, parameter ROM_INIT = "rom.hex", parameter ROM_IN_DDR = 0)
 (
 	input         clk,
 
@@ -68,6 +68,9 @@ generate if (ROM_INIT_EN) begin : g_init
 	end
 end endgenerate
 `else
+generate if (ROM_IN_DDR) begin : g_rom_ddr
+	assign q = 16'h0000;
+end else begin : g_rom_m10k
 altsyncram ram (
 	.clock0    (clk),
 	.address_a (mem_wa),
@@ -116,6 +119,7 @@ defparam
 	ram.ram_block_type = "M10K",
 	ram.read_during_write_mode_mixed_ports = "DONT_CARE",
 	ram.width_byteena_a = 1;
+end endgenerate
 `endif
 
 endmodule

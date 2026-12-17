@@ -3,14 +3,14 @@
 set -eu
 cd "$(dirname "$0")"
 mkdir -p build
-CPU=../rtl/AP68040
+CPU=../rtl/ap68040
 for model in standalone next; do
 	if [ "$model" = standalone ]; then
 		ram="$CPU/rtl/primitives/dpram.v"
 	else
 		ram=../rtl/next/dpram.v
 	fi
-	iverilog -g2012 -I "$CPU/rtl" -s tb_ap040_cache_snoop \
+	iverilog -g2012 -DVERILATOR -I "$CPU/rtl" -s tb_ap040_cache_snoop \
 		-o "build/cache_snoop_$model.vvp" "$CPU/tb/tb_ap040_cache_snoop.v" \
 		"$CPU/rtl/ap040_cache.v" "$ram"
 	vvp "build/cache_snoop_$model.vvp" > "build/cache_snoop_$model.log"

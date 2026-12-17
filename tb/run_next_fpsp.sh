@@ -22,11 +22,11 @@ case "$revision" in
     64|65) ;;
     *) echo "FPU_REVISION must be 64 (0x40) or 65 (0x41)" >&2; exit 2 ;;
 esac
-CPU=${CPU:-../rtl/AP68040/rtl}
+CPU=${CPU:-../rtl/ap68040/rtl}
 WORK=${WORK:-build/next_fpsp_${profile}_rev${revision}}
 mkdir -p "$WORK"
 python3 next_fpsp_fixture.py "$1" "$WORK/kernel.hex" --profile "$profile"
-verilator --binary --timing -j 4 -O3 -Wno-fatal --top-module tb_next_fpsp \
+verilator --binary --timing -j 4 -O3 -Wno-fatal -Wno-USEBEFOREDECL --top-module tb_next_fpsp \
     -GFPU_REVISION="$revision" \
     -I"$CPU" -Mdir "$WORK/vl" -o tb_next_fpsp tb_next_fpsp.sv \
     ../rtl/next/dpram.v \
@@ -40,9 +40,9 @@ for mode in supervisor user; do
     if [ "$mode" = user ]; then define="$define -DUSERMODE=1"; fi
     if [ "${CHECK_REPLAY:-0}" = 1 ]; then define="$define -DCHECK_REPLAY=1"; fi
     if [ "${CHECK_IMPROV_PACKED:-0}" = 1 ]; then define="$define -DCHECK_IMPROV_PACKED=1"; fi
-    "${VASM:-/opt/amiga/bin/vasmm68k_mot}" -m68040 -Fbin -quiet $define \
+    "${VASM:-vasmm68k_mot}" -m68040 -Fbin -quiet $define \
         -o "$WORK/$mode.bin" next_fpsp.s
-    python3 ../rtl/AP68040/tb/bin2hex.py "$WORK/$mode.bin" "$WORK/$mode.hex"
+    python3 ../rtl/ap68040/tb/bin2hex.py "$WORK/$mode.bin" "$WORK/$mode.hex"
     for latency in 0 3; do
         for fill in 0000 a55a; do
             echo "== $profile rev=$revision $mode FPSP, memory latency $latency, stack fill $fill =="
@@ -61,7 +61,7 @@ if [ -n "${LIBSYS:-}" ]; then
     python3 next_libsys_fixture.py "$LIBSYS" "$WORK"
     "${VASM:-/opt/amiga/bin/vasmm68k_mot}" -m68040 -Fbin -no-opt -quiet \
         -o "$WORK/sscanf.bin" next_sscanf.s
-    python3 ../rtl/AP68040/tb/bin2hex.py "$WORK/sscanf.bin" "$WORK/sscanf.hex"
+    python3 ../rtl/ap68040/tb/bin2hex.py "$WORK/sscanf.bin" "$WORK/sscanf.hex"
     for latency in 0 3; do
         for fill in 0000 a55a; do
             echo "== Improv libc sscanf rev=$revision, latency $latency, fill $fill =="

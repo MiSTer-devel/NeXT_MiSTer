@@ -29,6 +29,8 @@ module next_dma_stub
 	output [15:0] rdata,
 
 	input         vbl,           // frame pulse from the video timing
+	input         vid_blk_stb,   // 4-scanline block boundary strobe
+	input   [7:0] vid_blk,       // current 4-scanline block index (0x00..0xEA)
 	output reg    vid_int_set,   // raise INT_VIDEO
 	output reg    vid_int_clr    // release INT_VIDEO
 );
@@ -66,20 +68,31 @@ always @(posedge clk) begin
 	else q_lo <= regs_lo[rindex];
 end
 
-assign rdata = is_regs ? {q_hi, q_lo} : 16'h0000;
-
-// video channel limit register (long at 0x4184)
+// CHANNEL_VIDEO CSR (0x0180) and limit register (long at 0x4184)
+reg  [7:0] vid_csr;
 reg [31:0] vid_limit;
+wire is_vid_csr = !is_regs && (addr[13:2] == 12'h060);
+wire is_vid_lim =  is_regs && (addr[13:2] == 12'h061);
+wire [7:0] csr_or = (be[1] ? wdata[15:8] : 8'h00) | (be[0] ? wdata[7:0] : 8'h00);
+
+assign rdata = is_vid_lim ? (addr[1] ? vid_limit[15:0] : vid_limit[31:16]) :
+               is_regs    ? {q_hi, q_lo} :
+               (is_vid_csr && !addr[1]) ? {vid_csr, 8'h00} : 16'h0000;
+
+wire vid_hit = (vid_limit == 32'h000000EA) ? vbl :
+               (vid_blk_stb && (vid_limit != 32'd0) &&
+                (vid_limit < 32'h000000EA) && (vid_limit[7:0] == vid_blk));
 
 always @(posedge clk) begin
 	vid_int_set <= 0;
 	vid_int_clr <= 0;
 
 	if (reset) begin
+		vid_csr   <= 8'd0;
 		vid_limit <= 32'd0;
 	end
 	else begin
-		if (sel & we & is_regs & (addr[13:2] == 12'h061)) begin // 0x184>>2
+		if (sel & we & is_vid_lim) begin // 0x4184
 			if (!addr[1]) begin
 				if (be[1]) vid_limit[31:24] <= wdata[15:8];
 				if (be[0]) vid_limit[23:16] <= wdata[7:0];
@@ -90,11 +103,21 @@ always @(posedge clk) begin
 			end
 		end
 
-		// dma_video_interrupt() in Previous src/dma.c
-		if (vbl && vid_limit == 32'h000000EA) vid_int_set <= 1;
+		if (sel & we & is_vid_csr & !addr[1] & (csr_or != 8'd0)) begin
+			if (csr_or[4]) vid_csr    <= vid_csr & ~8'b00011011;
+			if (csr_or[1]) vid_csr[1] <= 1'b1;
+			if (csr_or[0]) vid_csr[0] <= 1'b1;
+			if (csr_or[3]) vid_csr[3] <= 1'b0;
+			if (csr_or[4] || csr_or[3] || !vid_csr[3]) vid_int_clr <= 1'b1;
+		end
 
-		// any write to the video channel CSR releases the interrupt
-		if (sel & we & !is_regs & (addr[13:0] == 14'h0180)) vid_int_clr <= 1;
+		// dma_video_interrupt() in Previous src/dma.c
+		if (vid_hit) begin
+			vid_csr[3] <= 1'b1;
+			if (vid_csr[1]) vid_csr[1] <= 1'b0;
+			else            vid_csr[0] <= 1'b0;
+			vid_int_set <= 1'b1;
+		end
 	end
 end
 

@@ -33,6 +33,7 @@ reg  [15:0] wdata = 0;
 wire [15:0] rdata;
 wire        int_keymouse, int_nmi, int_power;
 reg         swap_cmd_alt = 0;
+reg         osd_power = 0, osd_nmi = 0;
 
 next_kms_snd #(.CLK_HZ(1000000)) dut
 (
@@ -40,6 +41,8 @@ next_kms_snd #(.CLK_HZ(1000000)) dut
 	.ps2_key(ps2),
 	.ps2_mouse(ps2m),
 	.swap_cmd_alt(swap_cmd_alt),
+	.osd_power(osd_power),
+	.osd_nmi(osd_nmi),
 	.sel_kms(sel_kms),
 	.sel_csr(1'b0), .sel_sptr(1'b0), .sel_ptr(1'b0), .sel_ini(1'b0),
 	.addr(addr), .we(we), .be(be), .wdata(wdata), .rdata(rdata),
@@ -49,9 +52,13 @@ next_kms_snd #(.CLK_HZ(1000000)) dut
 	.int_keymouse(int_keymouse),
 	.int_nmi(int_nmi),
 	.int_power(int_power),
+	.soft_reset(soft_reset),
 	.sndin_active(), .sndin_clear(), .sndin_request(1'b0), .sndin_overrun(1'b0),
 	.audio_l(), .audio_r()
 );
+wire soft_reset;
+reg  saw_soft_reset = 0;
+always @(posedge clk) if (soft_reset) saw_soft_reset <= 1'b1;
 
 task kms_wr8;
 	input [3:0] a;
@@ -146,6 +153,13 @@ initial begin
 	repeat (10) @(posedge clk);
 	reset = 0;
 	repeat (10) @(posedge clk);
+
+	// Before KMS_ENABLE (0xE002 bit 1), KMS commands and keys are gated off
+	kms_cmd(8'hC6, 32'h0FFFFFF2);
+	key(1, 0, 8'h1C); key(0, 0, 8'h1C);
+	check(!int_keymouse && dut.km_dev_msk == 32'd0,
+	      "commands and keystrokes ignored while KMS_ENABLE=0");
+	kms_wr8(4'h2, 8'h02);        // KMS_ENABLE = 1
 
 	// disable all poll slots (0xF nibbles): a key event is dropped
 	// (a zero mask counts as device 0 polled, as in kms.c)
@@ -373,6 +387,7 @@ initial begin
 	reset = 0;
 	key(0, 0, 8'h09);
 	check(!int_power, "release after device reset cannot reassert power");
+	kms_wr8(4'h2, 8'h02);              // re-enable KMS_ENABLE after device reset
 
 	// Command + backquote raises INT_NMI without queueing KBD_INT, and
 	// writing NMI_RECEIVED (0x10) to KMS_Ctrl_KM clears it.
@@ -396,6 +411,118 @@ initial begin
 	key(0, 0, 8'h0E); rd_km_data(d);
 	key(0, 0, 8'h11); rd_km_data(d);
 	swap_cmd_alt = 0;
+
+	// 7th poll slot (km_dev_msk[7:4]), 0xC5 version/poll/reset, PS/2 mouse overflow clamp,
+	// and Left Command + Left Alt + Keypad * magic warm-reset chord
+	kms_cmd(8'hC6, 32'hFFFFFF00); // keyboard in 7th poll slot [7:4] = 0
+	key(1, 0, 8'h1C); rd_km_data(d);
+	check(d == 32'h1000_8039, "7th poll slot km_dev_msk[7:4] enables keyboard polling");
+	key(0, 0, 8'h1C); rd_km_data(d);
+
+	kms_cmd(8'hC5, 32'hF0000000); // read kbd 0 version
+	rd_km_data(d);
+	check(d == 32'h2000_0101, "0xC5 version read on kbd 0 returns 0x20000101");
+	kms_cmd(8'hC5, 32'hF1000000); // read mouse 0 version
+	rd_km_data(d);
+	check(d == 32'h2000_0102, "0xC5 version read on mouse 0 returns 0x20000102");
+	kms_cmd(8'hC5, 32'hF4000000); // probe unoccupied device 4 -> 0x70000000
+	rd_km_data(d);
+	check(d == 32'h7000_0000, "0xC5 probe of unoccupied device returns 0x70000000");
+
+	// PS/2 mouse overflow bit [6] clamps wrapped X delta to +63 (0x41)
+	kms_cmd(8'hC6, 32'h01FFFFF2);
+	@(posedge clk);
+	ps2m <= {~ps2m[24], 8'd0, 8'd2, 8'b0100_0000}; // X overflow=1, Xsign=0, wrapped dx=2
+	repeat (4) @(posedge clk);
+	rd_km_data(d);
+	check(d[7:1] == 7'h41, "PS/2 mouse X-overflow bit clamps wrapped byte to +63 (0x41)");
+
+	// Left Command (ext 0x1F -> 0x08) + Left Alt (0x11 -> 0x20) + Keypad * (0x7C -> 0x25)
+	saw_soft_reset = 0;
+	key(1, 1, 8'h1F); rd_km_data(d);
+	key(1, 0, 8'h11); rd_km_data(d);
+	key(1, 0, 8'h7C);
+	repeat (2) @(posedge clk);
+	check(saw_soft_reset && !int_keymouse,
+	      "Left Cmd + Left Alt + Keypad * triggers soft_reset without KBD_INT");
+	key(0, 0, 8'h7C); rd_km_data(d);
+	key(0, 0, 8'h11); rd_km_data(d);
+	key(0, 1, 8'h1F); rd_km_data(d);
+
+	// 0xC5 KM_CMD_RESET (0x0F) clears km_address & km_dev_msk
+	kms_cmd(8'hC5, 32'hEF040000); rd_km_data(d);
+	kms_cmd(8'hC5, 32'h0F000000); rd_km_data(d);
+	check(d == 32'h7000_0000 && dut.km_address == 4'd0 && dut.km_dev_msk == 32'd0,
+	      "0xC5 KM_CMD_RESET (0x0F) resets km_address and km_dev_msk");
+
+	// Split cmd_reg vs st_cmd: an asynchronous mouse event arriving between
+	// writing 0xE003 (cmd=0xC2 set_volume) and 0xE004..0xE007 must NOT clobber
+	// cmd_reg into 0xC6 (km_dev_msk)!
+	kms_cmd(8'hC6, 32'h01FFFFF2);
+	kms_wr8(4'h3, 8'hC2);            // CPU writes cmd_reg = 0xC2 (volume)
+	mouse(9'd2, 9'd0, 1'b0, 1'b0);   // async mouse event sets st_cmd <= 0xC6!
+	kms_rd8(4'h3, v);
+	check(v == 8'hC6, "async mouse event updates status st_cmd readback to 0xC6");
+	kms_wr8(4'h4, 8'hCF); kms_wr8(4'h5, 8'h00); kms_wr8(4'h6, 8'h00); kms_wr8(4'h7, 8'h00);
+	@(posedge clk);
+	check(dut.km_dev_msk == 32'h01FFFFF2 && dut.attenuation_l == 6'd15,
+	      "split cmd_reg executes 0xC2 volume without clobbering km_dev_msk");
+	rd_km_data(d);
+
+	// PS/2 dy = -256 (ps2_mouse[7]=0, ps2_mouse[5]=1, ps2_mouse[23:16]=8'h00):
+	// must negate without 9-bit wrap to +63 down (NeXT y field 0x41), not -63 up!
+	@(posedge clk);
+	ps2m <= {~ps2m[24], 8'h00, 8'h00, 8'b0010_1000};
+	repeat (4) @(posedge clk);
+	rd_km_data(d);
+	check(d[15:9] == 7'h41, "PS/2 dy = -256 negates cleanly to +63 down (0x41)");
+
+	// TKL PrintScreen (ext=1, 0x7C -> 0x25) triggers warm reset even with km_address != 0
+	kms_cmd(8'hC5, 32'hEF040000); rd_km_data(d);
+	kms_cmd(8'hC6, 32'h23FFFFF2);
+	saw_soft_reset = 0;
+	key(1, 1, 8'h1F); rd_km_data(d);
+	key(1, 0, 8'h11); rd_km_data(d);
+	key(1, 1, 8'h7C);
+	repeat (2) @(posedge clk);
+	check(saw_soft_reset && !int_keymouse,
+	      "TKL Left Cmd + Left Alt + PrintScreen triggers soft_reset at non-zero km_address");
+	key(0, 1, 8'h7C); rd_km_data(d);
+	key(0, 0, 8'h11); rd_km_data(d);
+	key(0, 1, 8'h1F); rd_km_data(d);
+
+	// F11 (8'h78) one-handed NMI, OSD NMI, OSD Power key, and masked-keyboard
+	// non-blocking queue discard (mouse behind masked keyboard still delivers!)
+	kms_cmd(8'hC5, 32'h0F000000); rd_km_data(d); // reset addr=0
+	kms_cmd(8'hC6, 32'h01FFFFF2);                // poll keyboard (0) + mouse (1)
+	key(1, 0, 8'h78); key(0, 0, 8'h78);          // F11 make/break
+	check(int_nmi && !int_keymouse, "F11 triggers one-handed INT_NMI without KBD_INT");
+	kms_wr8(4'h1, 8'h10);                        // clear NMI_RECEIVED
+	@(negedge clk);
+	check(!int_nmi, "W1C NMI_RECEIVED clears F11 INT_NMI");
+
+	@(negedge clk); osd_nmi <= 1'b1;
+	@(negedge clk); osd_nmi <= 1'b0;
+	check(int_nmi, "OSD NMI button asserts INT_NMI");
+	kms_wr8(4'h1, 8'h10);
+
+	osd_power = 1'b1; @(posedge clk);
+	check(int_power, "OSD Power key asserts INT_POWER");
+	osd_power = 1'b0; @(posedge clk);
+	check(!int_power, "OSD Power key release clears INT_POWER");
+
+	// Queue key1 (holds km_data), key2 (into km_q[0]), mouse (into km_q[1]),
+	// then mask off keyboard (1FFFFFF2) before popping km_data: key2 must be
+	// discarded without blocking mouse delivery!
+	key(1, 0, 8'h1C);                            // key1 -> km_data
+	key(0, 0, 8'h1C);                            // key2 -> km_q head
+	mouse(9'd5, 9'd0, 1'b0, 1'b0);               // mouse -> km_q behind key2
+	kms_cmd(8'hC6, 32'h1FFFFFF2);                // mask off keyboard (0), keep mouse (1)
+	rd_km_data(d);                               // consume key1
+	repeat (6) @(posedge clk);
+	check(int_keymouse, "masked keyboard entry at km_q head discarded without blocking mouse");
+	rd_km_data(d);
+	check(d[31:24] == 8'h01, "queued mouse packet delivered after masked keyboard discard");
 
 	if (errors == 0) $display("ALL PASS");
 	else             $display("%0d FAILURES", errors);

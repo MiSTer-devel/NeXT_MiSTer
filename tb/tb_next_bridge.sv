@@ -49,6 +49,8 @@ wire        brx_start, brx_valid, brx_ready;
 wire [10:0] brx_len;
 wire  [7:0] brx_data;
 wire [47:0] enet_mac;
+wire  [1:0] enet_rx_mode;
+wire        enet_mac_valid, enet_mac_stb;
 
 // bridge DDR3 port
 wire        eb_req, eb_we, eb_ack;
@@ -67,7 +69,8 @@ next_enet_dma #(.CLK_HZ(1000000)) enet
 	.btx_req(btx_req), .btx_len(btx_len), .btx_addr(btx_addr),
 	.btx_rd(btx_rd), .btx_q(btx_q), .btx_ack(btx_ack), .btx_done(btx_done),
 	.brx_start(brx_start), .brx_len(brx_len), .brx_valid(brx_valid),
-	.brx_data(brx_data), .brx_ready(brx_ready), .enet_mac(enet_mac),
+	.brx_data(brx_data), .brx_ready(brx_ready), .enet_mac(enet_mac), .enet_rx_mode(enet_rx_mode),
+	.enet_mac_valid(enet_mac_valid), .enet_mac_stb(enet_mac_stb),
 	.int_en_tx(), .int_en_rx(), .int_en_tx_dma(), .int_en_rx_dma()
 );
 
@@ -79,6 +82,9 @@ next_enet_bridge #(.CLK_HZ(1000000)) bridge
 	.brx_start(brx_start), .brx_len(brx_len), .brx_valid(brx_valid),
 	.brx_data(brx_data), .brx_ready(brx_ready),
 	.guest_mac(enet_mac),
+	.guest_rx_mode(enet_rx_mode),
+	.guest_mac_valid(enet_mac_valid),
+	.guest_mac_stb(enet_mac_stb),
 	.m_req(eb_req), .m_we(eb_we), .m_addr(eb_addr),
 	.m_wdata(eb_wdata), .m_rdata(eb_rdata), .m_ack(eb_ack)
 );
@@ -256,9 +262,12 @@ initial begin
 	check(ddr[MB_MAGIC/8] == 64'h4E58544554483031, "enable publishes mailbox magic");
 	check(ddr[MB_TXWPTR/8] == 0 && ddr[MB_RXWPTR/8] == 0 &&
 	      ddr[MB_RXRPTR/8] == 0, "enable clears stale pointers");
+	check(!ddr[MB_MAC/8][63], "zero MAC not marked valid before NodeID5 write");
 
 	// station MAC and modes; loopback DISABLED (DIS_LOOP set)
 	wr8(15'h6008, 8'h00); wr8(15'h6009, 8'h00); wr8(15'h600a, 8'h0f);
+	repeat (30) @(posedge clk);
+	check(!ddr[MB_MAC/8][63], "partial NodeID0..2 not published before NodeID5");
 	wr8(15'h600b, 8'h01); wr8(15'h600c, 8'h02); wr8(15'h600d, 8'h03);
 	wr8(15'h6004, 8'h02);        // TXMODE_DIS_LOOP: real wire
 	wr8(15'h6005, 8'h02);        // RX normal match
@@ -267,7 +276,8 @@ initial begin
 
 	repeat (40) @(posedge clk);
 	w64 = ddr[MB_MAC/8];
-	check(w64[63] && w64[47:0] == 48'h00000f010203, "guest MAC published");
+	check(w64[63] && w64[57:56] == 2'd2 && w64[47:0] == 48'h00000f010203,
+	      "guest MAC and rx_mode[1:0]=2 published");
 
 	// transmit through the EN_TX channel (ROM programming style)
 	wr32(15'h0110, 32'h00380000);
@@ -308,6 +318,8 @@ initial begin
 	check(ddr[MB_RXRPTR/8] == 64'd1, "RX_RPTR advanced");
 	rd8(15'h6002, v);
 	check(v[7], "RXSTAT_PKT_OK after bridge delivery");
+	rd8(15'h6000, v);
+	check(!v[5], "incoming wire RX does NOT spuriously set TXSTAT_TX_RECVD");
 	ok = 1;
 	for (i = 6; i < PKT_LEN; i = i + 1)
 		if (ram_byte(RX_BASE + i) != (i[7:0] ^ 8'h77)) ok = 0;
@@ -393,6 +405,50 @@ initial begin
 	check(ddr[MB_MAGIC/8] == 64'h4E58544554483031 &&
 	      ddr[MB_TXWPTR/8] == 0 && ddr[MB_RXWPTR/8] == 0 &&
 	      ddr[MB_RXRPTR/8] == 0, "re-enable starts an empty ring");
+
+	// EN_RESET mid-S_TX_FETCH (warm reset / driver reset while btx_req is up)
+	// must abort cleanly to S_IDLE without deadlocking the bridge.
+	wr8(15'h6006, 8'h00);
+	wr32(15'h0110, 32'h00380000);
+	wr32(15'h4310, TX_BASE);
+	wr32(15'h4114, (TX_BASE + PKT_LEN + 32'd15) | 32'h80000000);
+	wr32(15'h0110, 32'h00050000);
+	while (!btx_req) @(posedge clk);
+	@(posedge clk); // bridge enters S_TX_FETCH
+	wr8(15'h6006, 8'h80); // EN_RESET drops btx_req mid-fetch!
+	repeat (20) @(posedge clk);
+	wr8(15'h6006, 8'h00);
+	wr32(15'h0110, 32'h00380000);
+	wr32(15'h4310, TX_BASE);
+	wr32(15'h4114, (TX_BASE + PKT_LEN + 32'd15) | 32'h80000000);
+	wr32(15'h0110, 32'h00050000);
+	repeat (8000) @(posedge clk);
+	check(ddr[MB_TXWPTR/8] == 64'd1, "bridge recovers cleanly from mid-fetch EN_RESET");
+
+	// S_RX_HDR !brx_ready deferral + 50 us RX polling:
+	// Stop the MAC (EN_RESET=1 -> !brx_ready), publish a 60B broadcast frame in
+	// RX slot 0, and verify RX_RPTR stays 0 (frame NOT consumed or deadlocked in
+	// S_RX_HDR) while !brx_ready, then once EN_RESET clears and EN_RX DMA is armed,
+	// the 50 us poll (< 250 cycles @ 1 MHz) delivers the frame and advances RX_RPTR!
+	wr8(15'h6004, 8'h02);        // external wire (DIS_LOOP=1)
+	wr8(15'h6006, 8'h80);        // EN_RESET=1 -> en_stopped=1 -> brx_ready=0
+	for (i = 0; i < 6; i = i + 1) ddr_set_byte(MB_RXSLOT + 8 + i, 8'hFF);
+	for (i = 6; i < 60; i = i + 1) ddr_set_byte(MB_RXSLOT + 8 + i, 8'h30 + i[7:0]);
+	ddr[MB_RXSLOT/8] = {53'd0, 11'd60};
+	ddr[MB_RXWPTR/8] = 64'd1;
+	repeat (200) @(posedge clk); // > 3 x 50 us polls while !brx_ready
+	check(ddr[MB_RXRPTR/8] == 64'd0,
+	      "S_RX_HDR defers RX_RPTR advancement while !brx_ready instead of stalling or dropping");
+	wr8(15'h6006, 8'h00);        // release EN_RESET -> brx_ready=1
+	wr8(15'h6002, 8'h8f);
+	wr32(15'h0150, 32'h00380000);
+	wr32(15'h4350, RX_BASE + 32'h1400);
+	wr32(15'h4154, RX_BASE + 32'h1400 + 32'd128);
+	wr32(15'h0150, 32'h00050000);
+	repeat (350) @(posedge clk); // 50 us poll + 60B stream + 64B DMA (< 350 us, would fail at old 500 us poll!)
+	rd8(15'h6002, v);
+	check(ddr[MB_RXRPTR/8] == 64'd1 && v[7],
+	      "50 us RX polling delivers deferred RX frame promptly once brx_ready asserts");
 
 	if (errors == 0) $display("ALL PASS");
 	else             $display("%0d FAILURES", errors);

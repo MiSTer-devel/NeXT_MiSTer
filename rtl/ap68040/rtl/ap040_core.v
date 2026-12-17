@@ -70,6 +70,8 @@ module ap040_core
 	output     [31:0] itt1_out,
 	output     [31:0] dtt0_out,
 	output     [31:0] dtt1_out,
+	output            tc_we_out,
+	output            mmu_cfg_we_out,
 	output reg        pt_req,
 	output reg        pt_write,
 	output reg [31:0] pt_addr,
@@ -163,6 +165,8 @@ assign itt0_out = itt0;
 assign itt1_out = itt1;
 assign dtt0_out = dtt0;
 assign dtt1_out = dtt1;
+assign tc_we_out      = !nreset || (ce && (state == S_MOVEC2) && (imm[11:0] == 12'h003));
+assign mmu_cfg_we_out = tc_we_out || (ce && (state == S_MOVEC2) && (imm[11:2] == 10'h001));
 assign pt_fc    = dfc;
 assign pf_fc    = dfc;
 
@@ -583,6 +587,7 @@ localparam S_FSAVE_B   = 8'd186;
 localparam S_FSAVE_BD  = 8'd187;
 localparam S_FREST_B   = 8'd188;
 localparam S_FREST_BD  = 8'd189;
+localparam S_FREST_C   = 8'd200;
 // Exception format is encoded in the registered entry state.  Loading
 // exc_fmt from these shallow state decodes removes the old direct path from
 // the instruction decoder into the exception-frame format register.
@@ -849,7 +854,8 @@ reg  [2:0] m16_form;
 reg  [2:0] m16_dst_rn;
 reg [31:0] m16_src, m16_dst, m16_an;
 reg  [1:0] m16_idx;
-reg [31:0] m16buf [0:3];
+(* ramstyle = "M10K, no_rw_check" *) reg [31:0] m16buf [0:3];
+reg [31:0] m16buf_q;
 reg        m16_rd_done;
 
 reg  [7:0] rst_cnt;
@@ -1133,11 +1139,13 @@ reg         fpu_rst;
 reg         fpu_fsave_ack;
 reg         fpu_frestore_idle;
 reg         fpu_frestore_unimp;
-reg  [15:0] fp_restore_cmd1, fp_restore_cmd3;
-reg   [2:0] fp_restore_stag, fp_restore_dtag, fp_restore_flags;
-reg  [95:0] fp_restore_fpt, fp_restore_et;
-reg   [7:0] fp_restore_cusavepc;
-reg         fp_restore_et15, fp_restore_fpt15;
+(* ramstyle = "M10K, no_rw_check" *) reg [31:0] fp_frame_ram [0:31];
+reg  [31:0] fp_frame_q;
+reg         fp_frame_we;
+reg   [4:0] fp_frame_wa;
+reg  [31:0] fp_frame_wd;
+reg         fp_c_v;
+reg   [4:0] fp_c_slot;
 reg   [1:0] fp_cnt;               // long transfers remaining
 reg   [3:0] fp_nb;                // operand bytes
 reg         fp_st;                // 1: store direction
@@ -1170,12 +1178,13 @@ wire        fpu_frestore_resume;
 wire  [2:0] fpu_fstate_grs;
 wire        fpu_fstate_wbte15;
 reg         fpu_pendcap;
-reg   [2:0] fp_restore_grs;
-reg         fp_restore_wbte15;
-reg  [95:0] fp_restore_wbt;
-reg  [31:0] fp_restore_fpiar;
 reg         fp_restore_busy;
 reg   [4:0] fpb_n;
+wire        fpu_frestore_slot_we = (state == S_FREST_C) && fp_c_v;
+always @(posedge clk) begin
+	if (ce && fp_frame_we) fp_frame_ram[fp_frame_wa] <= fp_frame_wd;
+	if (ce) fp_frame_q <= fp_frame_ram[fpb_n];
+end
 wire        fpu_fstate_busy;
 wire [95:0] fpu_fstate_wbt;
 wire [31:0] fpu_fstate_fpiar_c;
@@ -1189,12 +1198,38 @@ wire [15:0] fpu_fstate_cmd1, fpu_fstate_cmd3;
 wire  [2:0] fpu_fstate_stag, fpu_fstate_dtag, fpu_fstate_flags;
 wire [95:0] fpu_fstate_fpt, fpu_fstate_et;
 
+reg [2:0] fp_mvm_b_w;
+reg       fp_mvm_found_w;
+integer   fp_mvm_j;
+always @(*) begin
+	fp_mvm_found_w = 1'b0;
+	fp_mvm_b_w     = 3'd0;
+	for (fp_mvm_j = 7; fp_mvm_j >= 0; fp_mvm_j = fp_mvm_j - 1)
+		if (!fp_mvm_found_w && fp_list[fp_lsb ? (3'd7 - fp_mvm_j[2:0]) : fp_mvm_j[2:0]]) begin
+			fp_mvm_b_w     = fp_lsb ? (3'd7 - fp_mvm_j[2:0]) : fp_mvm_j[2:0];
+			fp_mvm_found_w = 1'b1;
+		end
+end
+wire [2:0] fp_mvm_sel_w = (!fp_st || fp_mode[1]) ? (3'd7 - fp_mvm_b_w) : fp_mvm_b_w;
+wire [2:0] fpu_srcr_pre = (state == S_FPU_DEC) ? ((imm[15:13] == 3'b011) ? imm[9:7] : imm[12:10]) :
+                          ((state == S_FPU_MVM) && fp_st && fp_mvm_found_w) ? fp_mvm_sel_w : fpu_srcr;
+wire [2:0] fpu_dstr_pre = (state == S_FPU_DEC) ? imm[9:7] : fpu_dstr;
+wire [1:0] m16_raddr    = (state == S_M16_RD2) ? 2'd0 : (m16_idx + 2'd1);
+
+always @(posedge clk) begin
+	if (ce) begin
+		if (state == S_M16_RD2) m16buf[m16_idx] <= m_val;
+		m16buf_q <= m16buf[m16_raddr];
+	end
+end
+
 generate if (AP040_HAS_FPU) begin : g_fpu
 	ap040_fpu fpu
 	(
 		.clk(clk), .nreset(nreset), .ce(ce),
 		.req(fpu_req), .op_class(fpu_class), .opmode(fpu_opm),
 		.src_fmt(fpu_fmt), .src_r(fpu_srcr), .dst_r(fpu_dstr),
+		.src_r_pre(fpu_srcr_pre), .dst_r_pre(fpu_dstr_pre),
 		.din(fpb), .done(fpu_done), .accepted(fpu_accepted),
 		.unimp(fpu_unimp), .unsupp(fpu_unsupp),
 		.exc_req(fpu_exc_req), .exc_vec(fpu_exc_vec), .dout(fpu_dout),
@@ -1214,20 +1249,15 @@ generate if (AP040_HAS_FPU) begin : g_fpu
 		.pend_capture(fpu_pendcap), .cur_vec(fpu_cur_vec),
 		.frestore_e1_pend(fpu_frestore_e1_pend),
 		.frestore_resume(fpu_frestore_resume),
-		.frestore_cusavepc(fp_restore_cusavepc),
-		.frestore_et15(fp_restore_et15), .frestore_fpt15(fp_restore_fpt15),
 		.fstate_grs(fpu_fstate_grs), .fstate_wbte15(fpu_fstate_wbte15),
-		.frestore_grs(fp_restore_grs), .frestore_wbte15(fp_restore_wbte15),
 		.fstate_busy(fpu_fstate_busy), .fstate_wbt(fpu_fstate_wbt),
 		.fstate_fpiar_c(fpu_fstate_fpiar_c),
-		.frestore_wbt(fp_restore_wbt), .frestore_fpiar(fp_restore_fpiar),
 		.frestore_busy(fp_restore_busy),
+		.frestore_slot_we(fpu_frestore_slot_we),
+		.frestore_slot(fp_c_slot),
+		.frestore_wdata(fp_frame_q),
 		.fsave_ack(fpu_fsave_ack), .frestore_idle(fpu_frestore_idle),
 		.frestore_unimp(fpu_frestore_unimp),
-		.frestore_cmd1(fp_restore_cmd1), .frestore_cmd3(fp_restore_cmd3),
-		.frestore_stag(fp_restore_stag), .frestore_dtag(fp_restore_dtag),
-		.frestore_flags(fp_restore_flags),
-		.frestore_fpt(fp_restore_fpt), .frestore_et(fp_restore_et),
 		.fp_reset(fpu_rst)
 	);
 end else begin : g_nofpu
@@ -2586,18 +2616,12 @@ task dispatch_dbcc;
 		state   <= S_DBCC1;
 	end
 endtask
-// Step D: the record applied in the decode cycle itself.  The immediate
-// forms take the body's own inline paths (immf / immf_reg), so the queue
-// ownership rules and the deferred S_IMMF case are unchanged; rr_b for the
-// immediate-to-register form is set by immf_reg on its inline path only, as
-// the body did.
-task apply_record_decode;
+// Step D: unified single-site decode record writer for both S_DECODE and
+// lookahead retirement (eliminating duplicate 25-register mux cones).
+task apply_record_unified;
+	input is_decode;
 	begin
-		// The record supersedes whatever the reduced body did for this
-		// opcode, including an exception it raised on a path the reducer
-		// left behind: the body's state write used to be overridden by the
-		// writes below, so the deferred exception entry is cancelled here.
-		xgo = 0;
+		if (is_decode) xgo = 0;
 		if (n_p_src_v) p_src <= n_p_src;
 		if (n_p_dst_v) p_dst <= n_p_dst;
 		if (n_p_rmw_v) p_rmw <= n_p_rmw;
@@ -2617,45 +2641,8 @@ task apply_record_decode;
 		if (n_src_rn_r_v) src_rn_r <= n_src_rn_r;
 		if (n_src_mode_r_v) src_mode_r <= n_src_mode_r;
 		if (n_rr_a_v) rr_a <= n_rr_a;
-		if (n_rr_b_v && n_next != NX_IMMREG) rr_b <= n_rr_b;
-		if (n_src_val_v) src_val <= n_src_val;
-		if (n_sh_rox_v) sh_rox <= n_sh_rox;
-		if (n_md_isdiv_v) md_isdiv <= n_md_isdiv;
-		if (n_md_sign_v) md_sign <= n_md_sign;
-		if (n_lk_cyc_v) lk_cyc <= n_lk_cyc;
-		case (n_next)
-			NX_PSTART: state <= S_PIPE_START;
-			NX_PREGS:  state <= S_PIPE_REGS;
-			NX_IMMF_PSTART: immf(n_immn, S_PIPE_START);
-			NX_IMMREG: immf_reg(n_immn, n_rr_b);
-			default: begin end
-		endcase
-	end
-endtask
-
-task apply_record;
-	begin
-		if (n_p_src_v) p_src <= n_p_src;
-		if (n_p_dst_v) p_dst <= n_p_dst;
-		if (n_p_rmw_v) p_rmw <= n_p_rmw;
-		if (n_p_wbsup_v) p_wbsup <= n_p_wbsup;
-		if (n_p_flags_v) p_flags <= n_p_flags;
-		if (n_p_sextw_v) p_sextw <= n_p_sextw;
-		if (n_p_dst_mem_bit_v) p_dst_mem_bit <= n_p_dst_mem_bit;
-		if (n_exec_kind_v) exec_kind <= n_exec_kind;
-		if (n_op_size_v) op_size <= n_op_size;
-		if (n_alu_op_v) alu_op <= n_alu_op;
-		if (n_p_dreg_v) p_dreg <= n_p_dreg;
-		if (n_p_dsize_v) p_dsize <= n_p_dsize;
-		if (n_p_ssize_v) p_ssize <= n_p_ssize;
-		if (n_p_sreg_v) p_sreg <= n_p_sreg;
-		if (n_dst_rn_r_v) dst_rn_r <= n_dst_rn_r;
-		if (n_dst_mode_r_v) dst_mode_r <= n_dst_mode_r;
-		if (n_src_rn_r_v) src_rn_r <= n_src_rn_r;
-		if (n_src_mode_r_v) src_mode_r <= n_src_mode_r;
-		if (n_rr_a_v) rr_a <= n_rr_a;
-		if (n_rr_b_v) rr_b <= n_rr_b;
-		if (n_src_val_v) src_val <= n_src_val;
+		if (n_rr_b_v && !(is_decode && n_next == NX_IMMREG)) rr_b <= n_rr_b;
+		if (n_src_val_v) src_val <= {28'd0, rd_qval};
 		if (n_sh_rox_v) sh_rox <= n_sh_rox;
 		if (n_md_isdiv_v) md_isdiv <= n_md_isdiv;
 		if (n_md_sign_v) md_sign <= n_md_sign;
@@ -2664,16 +2651,22 @@ task apply_record;
 			NX_PSTART: state <= S_PIPE_START;
 			NX_PREGS:  state <= S_PIPE_REGS;
 			NX_IMMF_PSTART: begin
-				imm <= n_immv;
-				epf_pop = 2'd1 + n_immn;
-				pc <= pc + 32'd2 + {29'd0, n_immn, 1'b0};
-				state <= S_PIPE_START;
+				if (is_decode) immf(n_immn, S_PIPE_START);
+				else begin
+					imm <= n_immv;
+					epf_pop = 2'd1 + n_immn;
+					pc <= pc + 32'd2 + {29'd0, n_immn, 1'b0};
+					state <= S_PIPE_START;
+				end
 			end
 			NX_IMMREG: begin
-				src_val <= n_immv; imm <= n_immv; x_ext <= n_immv;
-				epf_pop = 2'd1 + n_immn;
-				pc <= pc + 32'd2 + {29'd0, n_immn, 1'b0};
-				state <= S_PIPE_REGS;
+				if (is_decode) immf_reg(n_immn, n_rr_b);
+				else begin
+					src_val <= n_immv; imm <= n_immv; x_ext <= n_immv;
+					epf_pop = 2'd1 + n_immn;
+					pc <= pc + 32'd2 + {29'd0, n_immn, 1'b0};
+					state <= S_PIPE_REGS;
+				end
 			end
 			default: begin end
 		endcase
@@ -3200,7 +3193,8 @@ reg [2:0]    n_src_rn_r; reg n_src_rn_r_v;
 reg [2:0]    n_src_mode_r; reg n_src_mode_r_v;
 reg [3:0]    n_rr_a; reg n_rr_a_v;
 reg [3:0]    n_rr_b; reg n_rr_b_v;
-reg [31:0]   n_src_val; reg n_src_val_v;
+reg          n_src_val_v;
+wire [31:0]  n_src_val = {28'd0, rd_qval};
 reg          n_sh_rox; reg n_sh_rox_v;
 reg          n_md_isdiv; reg n_md_isdiv_v;
 reg          n_md_sign; reg n_md_sign_v;
@@ -3227,7 +3221,7 @@ always @* begin : decode_record
 	n_src_mode_r = 0; n_src_mode_r_v = 0;
 	n_rr_a = 0; n_rr_a_v = 0;
 	n_rr_b = 0; n_rr_b_v = 0;
-	n_src_val = 0; n_src_val_v = 0;
+	n_src_val_v = 0;
 	n_sh_rox = 0; n_sh_rox_v = 0;
 	n_md_isdiv = 0; n_md_isdiv_v = 0;
 	n_md_sign = 0; n_md_sign_v = 0;
@@ -3822,18 +3816,10 @@ always @* begin : decode_record
 								begin n_rr_a = {1'b0, rdd_rn}; n_rr_a_v = 1; end
 								n_inplace = 1;
 							end
-							else if (rdd_mode == 3'b111 && rdd_rn >= 3'b010 && rdd_rn <= 3'b100) begin
+							else 							if (rdd_mode == 3'b111 && rdd_rn >= 3'b010 && rdd_rn <= 3'b100) begin
 								// TRAPcc (optional operand words are consumed
 								// but otherwise ignored)
-								if (rdd_rn == 3'b010)
-									n_inplace = 1;
-								else if (rdd_rn == 3'b011)
-									n_inplace = 1;
-								else begin
-									if (cond_true(rd_ir[11:8]))
-										n_inplace = 1;
-									else n_inplace = 1;
-								end
+								n_inplace = 1;
 							end
 							else begin
 								// Scc
@@ -3850,7 +3836,7 @@ always @* begin : decode_record
 							// Register quick forms are handled by rd_valid above.
 							begin n_alu_op = rd_ir[8] ? `AP040_ALU_SUB : `AP040_ALU_ADD; n_alu_op_v = 1; end
 							begin n_p_src = SK_IMPL; n_p_src_v = 1; end
-							begin n_src_val = {28'd0, (rdd_reg9 == 3'd0) ? 4'd8 : {1'b0, rdd_reg9}}; n_src_val_v = 1; end
+							n_src_val_v = 1;
 							if (rdd_dst_not_alt) n_inplace = 1; // includes byte An
 							else begin
 								begin n_op_size = rdd_std_size; n_op_size_v = 1; end
@@ -3863,24 +3849,7 @@ always @* begin : decode_record
 					end
 
 					//---------------------------------------- 0x6: Bcc/BSR/BRA
-					4'h6: begin
-						if (rd_ir[7:0] == 8'h00 || rd_ir[7:0] == 8'hFF) begin
-							n_inplace = 1;
-							n_inplace = 1;
-							n_inplace = 1;
-						end
-						else if (rd_ir[11:8] == 4'h1) begin : bsr_b
-							// BSR.B; an odd target faults with A7 untouched
-							reg [31:0] bt;
-							bt = pc + sxb(rd_ir[7:0]);
-							if (bt[0]) n_inplace = 1;
-							else begin
-								n_inplace = 1;
-								n_inplace = 1;
-							end
-						end
-						else n_inplace = 1;
-					end
+					4'h6: n_inplace = 1;
 
 					//------------------------------------------- 0x7: MOVEQ
 					4'h7: begin
@@ -4223,7 +4192,7 @@ always @* begin : decode_record
 							end
 							else begin
 								begin n_p_src = SK_IMPL; n_p_src_v = 1; end
-								begin n_src_val = {26'd0, (rdd_reg9 == 3'd0) ? 6'd8 : {3'd0, rdd_reg9}}; n_src_val_v = 1; end
+								n_src_val_v = 1;
 							end
 							n_next = NX_PSTART;
 						end
@@ -4455,6 +4424,9 @@ always @(posedge clk) begin
 	brf_seed_n  = 4'd0;
 	brf_seed_req = 0;
 	brf_seed_a  = 4'd0;
+	fp_frame_we = 0;
+	fp_frame_wa = 5'd0;
+	fp_frame_wd = 32'd0;
 
 	if (!nreset) begin
 		state <= S_START;
@@ -4486,18 +4458,12 @@ always @(posedge clk) begin
 		fpu_req <= 0; fpu_class <= 0; fpu_opm <= 0; fpu_fmt <= 0;
 		fpu_srcr <= 0; fpu_dstr <= 0; fpb <= 0;
 		fpu_bg <= 0; fpu_pend_exc <= 0; fpu_pend_vec <= 0;
-		fpu_pendcap <= 0; fp_restore_grs <= 0; fp_restore_wbte15 <= 0;
-		fp_restore_wbt <= 0; fp_restore_fpiar <= 0; fp_restore_busy <= 0;
-		fpb_n <= 0;
+		fpu_pendcap <= 0; fp_restore_busy <= 0;
+		fpb_n <= 0; fp_c_v <= 0; fp_c_slot <= 0;
 		fpu_crsel <= 0; fpu_crwe <= 0; fpu_crwd <= 0; fpu_iawe <= 0;
 		fpu_bsun <= 0;
 		fpu_fmsel <= 0; fpu_fmwe <= 0; fpu_fmwd <= 0; fpu_rst <= 0;
 		fpu_fsave_ack <= 0; fpu_frestore_idle <= 0; fpu_frestore_unimp <= 0;
-		fp_restore_cmd1 <= 0; fp_restore_cmd3 <= 0;
-		fp_restore_stag <= 0; fp_restore_dtag <= 0; fp_restore_flags <= 0;
-		fp_restore_fpt <= 0; fp_restore_et <= 0;
-		fp_restore_cusavepc <= 0;
-		fp_restore_et15 <= 0; fp_restore_fpt15 <= 0;
 		fp_cnt <= 0; fp_nb <= 0; fp_st <= 0; fp_list <= 0; fp_mode <= 0;
 		fp_st_epend <= 0; fp_st_evec <= 0;
 		fp_rev <= 0; fp_lsb <= 0;
@@ -6634,7 +6600,11 @@ always @(posedge clk) begin
 				else if (m_val == FPU_UNIMP_HEADER) begin
 					fp_restore_busy <= 0;
 					// $40 has no CMDREG3B; do not inherit it from a prior BUSY.
-					if (FPU_REV40) fp_restore_cmd3 <= 0;
+					if (FPU_REV40) begin
+						fp_frame_we = 1'b1;
+						fp_frame_wa = 5'd13;
+						fp_frame_wd = 32'd0;
+					end
 					fp_n <= 4'd1;
 					mrd(ea_addr + 32'd4, `AP040_SZ_L, S_FREST_U);
 				end
@@ -6647,27 +6617,14 @@ always @(posedge clk) begin
 			end
 
 			S_FREST_U: begin
-				case (FPU_REV40 ? fp_n + 4'd2 : fp_n)
-					4'd1: fp_restore_cmd3 <= m_val[31:16];
-					4'd3: begin
-					fp_restore_stag <= m_val[31:29];
-					fp_restore_grs  <= m_val[25:23];
+				fp_frame_we = 1'b1;
+				fp_frame_wa = {1'b0, fp_n} + (FPU_REV40 ? 5'd14 : 5'd12);
+				fp_frame_wd = m_val;
+				if (fp_n == FPU_UNIMP_LAST) begin
+					fpb_n  <= 5'd13;
+					fp_c_v <= 1'b0;
+					state  <= S_FREST_C;
 				end
-					4'd4: fp_restore_cmd1 <= m_val[31:16];
-					4'd5: begin
-					fp_restore_dtag   <= m_val[31:29];
-					fp_restore_wbte15 <= m_val[20];
-				end
-					4'd6: fp_restore_flags <= {m_val[26], m_val[25], m_val[20]};
-					4'd7: fp_restore_fpt[95:64] <= m_val;
-					4'd8: fp_restore_fpt[63:32] <= m_val;
-					4'd9: fp_restore_fpt[31:0] <= m_val;
-					4'd10: fp_restore_et[95:64] <= m_val;
-					4'd11: fp_restore_et[63:32] <= m_val;
-					4'd12: fp_restore_et[31:0] <= m_val;
-					default: ; // reserved longword at offset $08
-				endcase
-				if (fp_n == FPU_UNIMP_LAST) state <= S_FREST_UD;
 				else begin
 					fp_n <= fp_n + 4'd1;
 					mrd(ea_addr + ({28'd0, fp_n} << 2) + 32'd4,
@@ -6676,38 +6633,32 @@ always @(posedge clk) begin
 			end
 
 			S_FREST_B: begin
-				case (fpb_n)
-					5'd2:  fp_restore_cusavepc <= m_val[31:24];
-					5'd6:  fp_restore_wbt[95:64] <= m_val;
-					5'd7:  fp_restore_wbt[63:32] <= m_val;
-					5'd8:  fp_restore_wbt[31:0]  <= m_val;
-					5'd10: fp_restore_fpiar <= m_val;
-					5'd13: fp_restore_cmd3 <= m_val[31:16];
-					5'd15: begin
-						fp_restore_stag <= m_val[31:29];
-						fp_restore_et15 <= m_val[28];
-						fp_restore_grs  <= m_val[25:23];
-					end
-					5'd16: fp_restore_cmd1 <= m_val[31:16];
-					5'd17: begin
-						fp_restore_dtag   <= m_val[31:29];
-						fp_restore_fpt15  <= m_val[28];
-						fp_restore_wbte15 <= m_val[20];
-					end
-					5'd18: fp_restore_flags <= {m_val[26], m_val[25], m_val[20]};
-					5'd19: fp_restore_fpt[95:64] <= m_val;
-					5'd20: fp_restore_fpt[63:32] <= m_val;
-					5'd21: fp_restore_fpt[31:0]  <= m_val;
-					5'd22: fp_restore_et[95:64]  <= m_val;
-					5'd23: fp_restore_et[63:32]  <= m_val;
-					5'd24: fp_restore_et[31:0]   <= m_val;
-					default: ;
-				endcase
-				if (fpb_n == 5'd24) state <= S_FREST_BD;
+				fp_frame_we = 1'b1;
+				fp_frame_wa = fpb_n;
+				fp_frame_wd = m_val;
+				if (fpb_n == 5'd24) begin
+					fpb_n  <= 5'd2;
+					fp_c_v <= 1'b0;
+					state  <= S_FREST_C;
+				end
 				else begin
 					fpb_n <= fpb_n + 5'd1;
 					mrd(ea_addr + ({27'd0, fpb_n} << 2) + 32'd4,
 					    `AP040_SZ_L, S_FREST_B);
+				end
+			end
+
+			S_FREST_C: begin
+				if (!fp_c_v) begin
+					fp_c_v    <= 1'b1;
+					fp_c_slot <= fpb_n;
+					fpb_n     <= fpb_n + 5'd1;
+				end else if (fp_c_slot == 5'd24) begin
+					fp_c_v <= 1'b0;
+					state  <= fp_restore_busy ? S_FREST_BD : S_FREST_UD;
+				end else begin
+					fp_c_slot <= fpb_n;
+					if (fpb_n != 5'd24) fpb_n <= fpb_n + 5'd1;
 				end
 			end
 
@@ -7326,29 +7277,20 @@ always @(posedge clk) begin
 				// mode's convention.  Predec stores walk the mask from the
 				// LSB so the ascending address walk reproduces the layout
 				// of the hardware's descending one.
-				reg [2:0] b;
-				reg found;
-				integer j;
-				found = 0; b = 0;
-				for (j = 7; j >= 0; j = j - 1)
-					if (!found && fp_list[fp_lsb ? (3'd7 - j[2:0]) : j[2:0]]) begin
-						b = fp_lsb ? (3'd7 - j[2:0]) : j[2:0];
-						found = 1;
-					end
-					if (!found) begin
-						if (fp_ea_pd)
-							rfw({1'b1, d_rn}, t_a - {25'd0, fp_adj});
-						else if (fp_ea_pi) rfw({1'b1, d_rn}, t_a);
+				if (!fp_mvm_found_w) begin
+					if (fp_ea_pd)
+						rfw({1'b1, d_rn}, t_a - {25'd0, fp_adj});
+					else if (fp_ea_pi) rfw({1'b1, d_rn}, t_a);
 					fetch_next;
 				end
 				else begin
-					fp_list <= fp_list & ~(8'd1 << b);
-					fpu_fmsel <= (!fp_st || fp_mode[1]) ? (3'd7 - b) : b;
+					fp_list <= fp_list & ~(8'd1 << fp_mvm_b_w);
+					fpu_fmsel <= fp_mvm_sel_w;
 					// FMOVEM stores share the FPU's ordinary source-register
 					// read port.  S_FPU_MVM2 provides a full setup cycle before
 					// fm_rdata is consumed; loads still write through fm_sel.
 					if (fp_st)
-						fpu_srcr <= (!fp_st || fp_mode[1]) ? (3'd7 - b) : b;
+						fpu_srcr <= fp_mvm_sel_w;
 					if (fp_ea_pd) t_a <= t_a;   // base already lowered
 					fp_n <= 0;
 					state <= S_FPU_MVM2;
@@ -7547,7 +7489,6 @@ always @(posedge clk) begin
 			S_M16_RD: mrd(m16_src + {28'd0, m16_idx, 2'b00}, `AP040_SZ_L, S_M16_RD2);
 
 			S_M16_RD2: begin
-				m16buf[m16_idx] <= m_val;
 				if (m16_idx == 2'd3) begin
 					m16_idx <= 0;
 					state <= S_M16_WR;
@@ -7559,7 +7500,7 @@ always @(posedge clk) begin
 			end
 
 			S_M16_WR: mwr(m16_dst + {28'd0, m16_idx, 2'b00}, `AP040_SZ_L,
-			              m16buf[m16_idx], S_M16_WR2);
+			              m16buf_q, S_M16_WR2);
 
 			S_M16_WR2: begin
 				if (m16_idx == 2'd3) state <= S_M16_INC;
@@ -8855,7 +8796,6 @@ always @(posedge clk) begin
 						end
 					endcase
 				end
-				if (!n_inplace) apply_record_decode;
 			end
 			S_STOP_LD: begin
 				epf_flush;
@@ -8908,7 +8848,6 @@ always @(posedge clk) begin
 
 		// The retire boundary the arm above asked for (see fetch_next).
 		if (mgo) mem_issue;
-		if (igo) immf_now(igo_n, igo_ret);
 		if (retire_req) fetch_next_body;
 		// go_pc_now and exc_now run after the lookahead arm (below): the
 		// arm's forward taken Bcc raises pgo, and go_pc's own address-error
@@ -8916,26 +8855,11 @@ always @(posedge clk) begin
 		// arm writes is written by either when they fire in the same cycle
 		// (a retire that pops never carries an exception).  (2026-09-17)
 
-		// Single shared-descriptor control writer. In normal decode only
-		// covered opcode families suppress their legacy body; unrelated
-		// system/FPU/control decoding carries no global rd_valid qualifier.
-		// For lookahead, rd_queue_pop proves fetch_next passed IRQ/trace,
-		// resident-PC/context and same-cycle flush checks. The bounded ALU
-		// producer set cannot change the active A7 bank or emit aux writes.
-		// S_DECODE itself never uses lookahead: rd_ir still selects ir there.
-		// A completed store with nothing left to do (S_MWR, r_m_ret ==
-		// S_NEXT) is a producer too: it retires through the same
-		// fetch_next, writes no register at that point, and its
-		// self-modifying-code flush already blocks the pop.
-		// Steps C/C2/C3: every retire that pops the next opcode (rd_queue_pop
-		// is set only by fetch_next's pop branch) hands it over from the
-		// descriptor or the decode record when they cover it, from this one
-		// site: the same call inside fetch_next was inlined at 83 sites and
-		// cost 8,400 ALMs of duplicated record muxes.
 		if (rd_valid && ((state == S_DECODE) || (rd_queue_pop && n_desc_ok)))
 			dispatch_reg_decode;
-		else if (rd_queue_pop && n_apply_ok)
-			apply_record;
+		else if (((state == S_DECODE) && !n_inplace) || (rd_queue_pop && n_apply_ok))
+			apply_record_unified(state == S_DECODE);
+		if (igo) immf_now(igo_n, igo_ret);
 		// The branch lookahead: fetch_next has just dispatched the Bcc at
 		// the head into S_DECODE; resolve it here instead.  Taken: the
 		// same redirect finish_bcc would take a cycle later (refill
